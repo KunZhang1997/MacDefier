@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Mac App Store upload hard requirement (ITMS-90296). -->
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<!-- Full product capabilities preserved without pre-emptive feature cuts. -->
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>com.apple.security.files.user-selected.read-write</key>
+	<true/>
+	<key>com.apple.security.files.downloads.read-write</key>
+	<true/>
+	<key>com.apple.developer.team-identifier</key>
+	<string>YOUR_TEAM_ID</string>
+	<key>com.apple.application-identifier</key>
+	<string>YOUR_TEAM_ID.com.macdefier.app</string>
+</dict>
+</plist>

@@ -74,9 +74,14 @@ public struct UninstallTargetIdentity: Sendable, Hashable {
             verified.append(EmbeddedExtension(path: PathGate.standardizeOnly(url.path), signature: childSignature))
         }
         // The parent seal must still cover the same embedded code after discovery.
-        self.embeddedExtensions = !Task.isCancelled
-            && (try? UninstallFileBoundary.validate(snapshot)) != nil
-            && signatureReader(app.path) == signature ? verified : []
+        // Skip redundant full-bundle re-hash when no extensions were verified.
+        if verified.isEmpty {
+            self.embeddedExtensions = []
+        } else {
+            self.embeddedExtensions = !Task.isCancelled
+                && (try? UninstallFileBoundary.validate(snapshot)) != nil
+                && signatureReader(app.path) == signature ? verified : []
+        }
     }
 
     public init(bundleID: String, displayName: String, originalAppPath: String, verifiedResidualPaths: [String] = []) {

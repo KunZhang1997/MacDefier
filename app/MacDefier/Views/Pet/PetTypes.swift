@@ -60,8 +60,31 @@ enum PetSkinStore {
 }
 
 enum PetAssets {
+    private static let cacheLock = NSLock()
+    /// Caches resolved built-in pet art (including negative nil misses) to avoid per-frame Bundle/NSImage lookups.
+    private static var imageCache: [String: NSImage?] = [:]
+
     /// Prefer `pet_{a|b}_{mood}.png`, then legacy `pet_{mood}.png` / catalog names.
     static func image(for mood: PetMood, skin: PetSkin) -> NSImage? {
+        let moodKey = mood.rawValue
+        let prefix = skin.assetPrefix
+        let cacheKey = "\(prefix):\(moodKey)"
+
+        cacheLock.lock()
+        if let cached = imageCache[cacheKey] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
+        let resolved = resolveUncachedImage(mood: mood, skin: skin)
+        cacheLock.lock()
+        imageCache[cacheKey] = .some(resolved)
+        cacheLock.unlock()
+        return resolved
+    }
+
+    private static func resolveUncachedImage(mood: PetMood, skin: PetSkin) -> NSImage? {
         let moodKey = mood.rawValue
         let prefix = skin.assetPrefix
 

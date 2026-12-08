@@ -194,6 +194,48 @@ public enum UserLaunchAgentService {
         }
 
         var loadedPathCache: [String: String?] = [:]
+        if let statuses {
+            // 并发查询所有已加载 label 的 plist 路径，将 20× 串行 launchctl print (1.2s+) 压至并发 ~200ms
+            let labelsToQuery = Array(Set(parsedPlists.compactMap { entry -> String? in
+                statuses[entry.parsed.label] != nil ? entry.parsed.label : nil
+            }))
+            if labelsToQuery.count > 1 {
+                let cacheLock = NSLock()
+                let workers = min(6, labelsToQuery.count)
+                var nextIdx = 0
+                var cancelledFlag = isCancelled()
+
+                // Iteration 0 runs on the calling thread (which inherits Task.isCancelled) and
+                // propagates cancellation via `cancelledFlag` to all GCD worker threads.
+                DispatchQueue.concurrentPerform(iterations: workers) { _ in
+                    while true {
+                        if isCancelled() {
+                            cacheLock.lock()
+                            cancelledFlag = true
+                            cacheLock.unlock()
+                            break
+                        }
+                        cacheLock.lock()
+                        if cancelledFlag {
+                            cacheLock.unlock()
+                            break
+                        }
+                        let i = nextIdx
+                        if i >= labelsToQuery.count {
+                            cacheLock.unlock()
+                            break
+                        }
+                        nextIdx = i + 1
+                        cacheLock.unlock()
+                        let label = labelsToQuery[i]
+                        let queried = queryLoadedPlistPath(uid: uid, label: label, environment: environment)
+                        cacheLock.lock()
+                        loadedPathCache[label] = queried
+                        cacheLock.unlock()
+                    }
+                }
+            }
+        }
         var items: [UserLaunchAgentItem] = []
         for entry in parsedPlists {
             if isCancelled() { return UserLaunchAgentScanResult(items: items, probeFailed: true) }

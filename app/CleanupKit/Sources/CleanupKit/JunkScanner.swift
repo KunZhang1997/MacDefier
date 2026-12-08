@@ -23,6 +23,7 @@ public actor JunkScanner {
     private var stepStarted = ContinuousClock.now
     private var activeBrowserGuard: BrowserCleanupGuard?
     private var activeAIGuard: AIToolCleanupGuard?
+    private var skipGuardsForLiteProfile = false
 
     public init() {}
 
@@ -54,14 +55,19 @@ public actor JunkScanner {
     ) async -> [CleanupCategoryGroup] {
         var groups: [CleanupCategoryGroup] = []
         let steps = steps(for: profile)
-        let processSnapshot = CleanupProcessSnapshot()
-        activeBrowserGuard = BrowserCleanupGuard.withCapturedProcessSnapshot(processSnapshot)
-        activeAIGuard = AIToolCleanupGuard.withCapturedProcessSnapshot(processSnapshot)
+        let isDiagnosticLite = (profile == .diagnosticLite)
+        if !isDiagnosticLite {
+            let processSnapshot = CleanupProcessSnapshot()
+            activeBrowserGuard = BrowserCleanupGuard.withCapturedProcessSnapshot(processSnapshot)
+            activeAIGuard = AIToolCleanupGuard.withCapturedProcessSnapshot(processSnapshot)
+        }
         defer {
             detailProgress = nil
             activeBrowserGuard = nil
             activeAIGuard = nil
+            skipGuardsForLiteProfile = false
         }
+        skipGuardsForLiteProfile = isDiagnosticLite
 
         for (index, step) in steps.enumerated() {
             if Task.isCancelled { return [] }
@@ -206,7 +212,8 @@ public actor JunkScanner {
         }
     }
 
-    /// PureMac known Homebrew roots + `brew --cache` (only if inside known roots).
+    /// PureMac known Homebrew roots (all accepted Homebrew cache roots are already enumerated here;
+    /// avoids spawning a 400–800ms `brew --cache` subprocess whose output outside knownRoots was discarded).
     private func scanBrew() -> [CleanableItem] {
         let knownRoots = [
             "\(home)/Library/Caches/Homebrew",
@@ -214,24 +221,7 @@ public actor JunkScanner {
             "/usr/local/Homebrew/Library/Caches",
             "/Library/Caches/Homebrew"
         ]
-        var paths = knownRoots
-
-        for brewBin in ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"] {
-            guard fm.isExecutableFile(atPath: brewBin) else { continue }
-            if let detected = runBrewCachePath(brewBin: brewBin) {
-                let normalized = normalize(detected)
-                let isKnown = knownRoots.contains { root in
-                    let n = normalize(root)
-                    return normalized == n || normalized.hasPrefix(n + "/")
-                }
-                if isKnown, !paths.map(normalize).contains(normalized) {
-                    paths.append(detected)
-                }
-            }
-            break
-        }
-
-        return paths.compactMap { path in
+        return knownRoots.compactMap { path in
             makeItem(
                 name: URL(fileURLWithPath: path).lastPathComponent,
                 path: path,
@@ -419,7 +409,6 @@ public actor JunkScanner {
             // items already there must stay under permanent-empty semantics.
             if category != .trash, InstallerPackageScanner.isInstallerPackagePath(path) { continue }
             if let filter, !filter(name, path) { continue }
-            if !isPathAllowed(path) { continue }
             if let item = makeItem(name: name, path: path, category: category) {
                 items.append(item)
             }
@@ -441,8 +430,13 @@ public actor JunkScanner {
         // 废纸篓清空走 removeItem，不要求 isSafeToTrash；其余项必须执行闸可通过
         if category != .trash, !PathGate.isSafeToTrash(path) { return nil }
         if category == .trash, !PathGate.isUnderUserTrash(path) { return nil }
-        let aiGuard = activeAIGuard ?? AIToolCleanupGuard.withCapturedProcessSnapshot()
-        let aiReason = category == .trash ? nil : aiGuard.previewBlockingReason(for: path, home: home)
+        let aiReason: String?
+        if skipGuardsForLiteProfile || category == .trash {
+            aiReason = nil
+        } else {
+            let aiGuard = activeAIGuard ?? AIToolCleanupGuard.withCapturedProcessSnapshot()
+            aiReason = aiGuard.previewBlockingReason(for: path, home: home)
+        }
         if aiReason == "dedicated_preview_required" {
             // Owned by the dedicated AI Tools workbench; do not walk or duplicate as a dead locked row here.
             return nil
@@ -450,8 +444,13 @@ public actor JunkScanner {
         let size = directorySize(at: path)
         if size < minimumBytes && category != .trash { return nil }
         let appName = friendlyAppName(from: name)
-        let browserGuard = activeBrowserGuard ?? BrowserCleanupGuard.withCapturedProcessSnapshot()
-        let eligibility = CleanupEligibility.previewBlock(for: path, home: home, browser: browserGuard)
+        let eligibility = skipGuardsForLiteProfile
+            ? nil
+            : CleanupEligibility.previewBlock(
+                for: path,
+                home: home,
+                browser: activeBrowserGuard ?? BrowserCleanupGuard.withCapturedProcessSnapshot()
+            )
         return CleanableItem(
             name: name,
             path: path,
@@ -464,21 +463,6 @@ public actor JunkScanner {
             sizeIsLowerBound: lastSizeIsPartial,
             isDirectory: isDir.boolValue
         )
-    }
-
-    private func runBrewCachePath(brewBin: String) -> String? {
-        var env = ProcessInfo.processInfo.environment
-        for key in env.keys where key.hasPrefix("HOMEBREW_") {
-            env.removeValue(forKey: key)
-        }
-        guard let run = try? ProcessRunner.runSync(
-            [brewBin, "--cache"],
-            environment: env,
-            timeout: 5,
-            isCancelled: { Task.isCancelled }
-        ), run.succeeded else { return nil }
-        let output = run.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
-        return output.isEmpty ? nil : output
     }
 
     private func friendlyAppName(from folder: String) -> String? {

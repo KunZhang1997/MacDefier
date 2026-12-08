@@ -52,8 +52,8 @@ enum IPPublicHistoryStore {
     static let maxEntries = 200
     /// Drop entries older than this even under maxEntries.
     static let maxAgeDays: Int = 30
-
-    private static var fileURL: URL {
+    private static let ioLock = NSLock()
+    private static let cachedFileURL: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         #if DEBUG
@@ -63,10 +63,12 @@ enum IPPublicHistoryStore {
         #endif
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("ip-public-history.json")
-    }
+    }()
 
     static func load() -> IPPublicHistoryDisk {
-        let url = fileURL
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        let url = cachedFileURL
         guard FileManager.default.fileExists(atPath: url.path),
               let data = try? Data(contentsOf: url),
               var disk = try? JSONDecoder().decode(IPPublicHistoryDisk.self, from: data)
@@ -79,11 +81,13 @@ enum IPPublicHistoryStore {
     }
 
     static func save(_ disk: IPPublicHistoryDisk) {
+        ioLock.lock()
+        defer { ioLock.unlock() }
         var copy = disk
         copy.entries = prune(copy.entries)
         copy.geoCache = pruneGeo(copy.geoCache)
         guard let data = try? JSONEncoder().encode(copy) else { return }
-        try? data.write(to: fileURL, options: [.atomic])
+        try? data.write(to: cachedFileURL, options: [.atomic])
     }
 
     static func prune(_ entries: [IPHistoryEntry]) -> [IPHistoryEntry] {

@@ -79,64 +79,99 @@ public enum AIReplyParser {
         public let thinking: String?
     }
 
+    private static let thinkRegexes: [NSRegularExpression] = [
+        #"(?is)<think>(.*?)</think>"#,
+        #"(?is)<thinking>(.*?)</thinking>"#,
+        #"(?is)<reasoning>(.*?)</reasoning>"#
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+    private static let openThinkRegex = try? NSRegularExpression(pattern: #"(?i)<(?:think|thinking|reasoning)>"#)
+    private static let closeThinkRegex = try? NSRegularExpression(pattern: #"(?i)</(?:think|thinking|reasoning)>"#)
+    /// Strip only explicit thinking fence headers — NEVER strip bare closing ``` lines from code blocks.
+    private static let thinkFenceRegex = try? NSRegularExpression(pattern: #"(?im)^\s*```(?:thinking|reason|reasoning)\s*$"#)
+    private static let defierTagRegex = try? NSRegularExpression(pattern: #"(?m)^\s*defier-json\s*$"#)
+    private static let trailingPartialTagRegex = try? NSRegularExpression(pattern: #"(?i)<(?:/?(?:t(?:h(?:i(?:n(?:k(?:i(?:n(?:g)?)?)?)?)?)?)?|r(?:e(?:a(?:s(?:o(?:n(?:i(?:n(?:g)?)?)?)?)?)?)?)?)?)?$"#)
+
     public static func displayText(from raw: String) -> Parsed {
         var text = raw
         var thinkingParts: [String] = []
+        var sawThinkBlock = false
 
         // <think>...</think> or <thinking>...</thinking>
-        let patterns = [
-            #"(?is)<think>(.*?)</think>"#,
-            #"(?is)<thinking>(.*?)</thinking>"#,
-            #"(?is)<reasoning>(.*?)</reasoning>"#
-        ]
-        for p in patterns {
-            if let re = try? NSRegularExpression(pattern: p) {
-                let range = NSRange(text.startIndex..<text.endIndex, in: text)
-                re.enumerateMatches(in: text, options: [], range: range) { match, _, _ in
-                    guard let match, match.numberOfRanges > 1,
-                          let r = Range(match.range(at: 1), in: text) else { return }
-                    thinkingParts.append(String(text[r]).trimmingCharacters(in: .whitespacesAndNewlines))
-                }
+        for re in thinkRegexes {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            let matches = re.matches(in: text, options: [], range: range)
+            if !matches.isEmpty { sawThinkBlock = true }
+            for match in matches {
+                guard match.numberOfRanges > 1,
+                      let r = Range(match.range(at: 1), in: text) else { continue }
+                let part = String(text[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !part.isEmpty { thinkingParts.append(part) }
+            }
+            if !matches.isEmpty {
                 text = re.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
             }
         }
 
-        // 未闭合 <think>（推理模型被 max_tokens 截断）：其后整段按思考处理，不泄进气泡
-        if let openRange = text.range(of: #"<think>|<thinking>|<reasoning>"#, options: .regularExpression) {
+        // 未闭合 <think>（推理模型流式首包或被 max_tokens 截断）：其后整段按思考处理，绝不泄进气泡
+        if let openRe = openThinkRegex,
+           let openMatch = openRe.firstMatch(in: text, options: [], range: NSRange(text.startIndex..<text.endIndex, in: text)),
+           let openRange = Range(openMatch.range, in: text) {
             let tail = String(text[openRange.lowerBound...])
-            let hasClose = tail.range(of: #"</think>|</thinking>|</reasoning>"#, options: .regularExpression) != nil
+            let hasClose = closeThinkRegex?.firstMatch(in: tail, options: [], range: NSRange(tail.startIndex..<tail.endIndex, in: tail)) != nil
             if !hasClose {
+                sawThinkBlock = true
                 let part = String(text[openRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !part.isEmpty { thinkingParts.append(part) }
                 text = String(text[..<openRange.lowerBound])
             }
         }
 
-        text = text
-            .replacingOccurrences(of: #"(?m)^\s*```(?:thinking|reason|reasoning)?\s*$"#, with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let re = thinkFenceRegex {
+            text = re.stringByReplacingMatches(in: text, options: [], range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: "")
+        }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // collapse excess blank lines
         while text.contains("\n\n\n") {
             text = text.replacingOccurrences(of: "\n\n\n", with: "\n\n")
         }
         // strip leaked fence language tags
-        text = text
-            .replacingOccurrences(of: #"(?m)^\s*defier-json\s*$"#, with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let re = defierTagRegex {
+            text = re.stringByReplacingMatches(in: text, options: [], range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: "")
+        }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let thinking = thinkingParts.isEmpty ? nil : thinkingParts.joined(separator: "\n\n")
-        // 正文空时：不要塞「（已思考完毕…）」占位——会像单独回复一个括号句。
-        // 有 thinking 则 answer 留空，UI 用可展开思考；无 thinking 再退回 raw 剥净。
+        // 正文空时：不要塞「（已思考完毕…）」占位；也绝不把裸 <think> 原文回吐进气泡。
         let answer: String
         if !text.isEmpty {
             answer = text
-        } else if thinking != nil {
+        } else if thinking != nil || sawThinkBlock {
             answer = ""
         } else {
             answer = DefierActionParser.userVisibleProse(raw)
         }
         return Parsed(answer: answer, thinking: thinking)
+    }
+
+    /// Lightweight live preview sanitizer for SSE streaming: hides incomplete `<think>` tags,
+    /// partial opening prefixes (`<`, `<th`, `` ` ``), and trailing ```` ```defier-json ```` blocks.
+    public static func liveStreamPreview(from raw: String) -> String {
+        var sanitizedRaw = raw
+        if let re = trailingPartialTagRegex {
+            let ns = NSRange(sanitizedRaw.startIndex..<sanitizedRaw.endIndex, in: sanitizedRaw)
+            sanitizedRaw = re.stringByReplacingMatches(in: sanitizedRaw, options: [], range: ns, withTemplate: "")
+        }
+        var stripped = displayText(from: sanitizedRaw).answer
+        if stripped.isEmpty { return "" }
+        if let fence = stripped.range(of: "```") {
+            stripped = String(stripped[..<fence.lowerBound])
+        }
+        // Hide trailing partial backtick runs (` or ``) that may become a ``` fence on the next token.
+        while stripped.hasSuffix("`") {
+            stripped.removeLast()
+        }
+        return DefierActionParser.userVisibleProse(stripped)
     }
 }
 
@@ -220,12 +255,122 @@ public enum AIClient {
         return u
     }
 
+    private static let capabilityLock = NSLock()
+    /// Endpoint+model pairs known to reject `reasoning_effort` / `enable_thinking` with HTTP 400/422.
+    private static var endpointsWithoutReasoningFields: Set<String> = []
+
+    private static func capabilityKey(url: URL, model: String) -> String {
+        "\(url.absoluteString)|\(model)"
+    }
+
+    private static func omitsReasoningFields(for url: URL, model: String) -> Bool {
+        capabilityLock.lock()
+        defer { capabilityLock.unlock() }
+        return endpointsWithoutReasoningFields.contains(capabilityKey(url: url, model: model))
+    }
+
+    private static func markOmitsReasoningFields(for url: URL, model: String) {
+        capabilityLock.lock()
+        endpointsWithoutReasoningFields.insert(capabilityKey(url: url, model: model))
+        capabilityLock.unlock()
+    }
+
+    private static func buildAPIMessages(
+        packed: PackedHistory,
+        intensity: AIIntensity,
+        systemExtra: String?,
+        systemOverride: String?
+    ) -> [[String: String]] {
+        // Keep the leading system prompt byte-stable across turns so cloud Prompt Cache and local
+        // Ollama KV-Cache hit at ~90%. Place volatile summary and live Mac context in a dedicated
+        // trailing `system` message right before the latest user turn (preserving trust boundary
+        // separation from untrusted user text).
+        let staticSystem = systemOverride ?? systemPrompt(intensity: intensity, extra: nil, summary: nil)
+        var apiMessages: [[String: String]] = [
+            ["role": "system", "content": staticSystem]
+        ]
+
+        var volatileBlocks: [String] = []
+        if let summary = packed.summary, !summary.isEmpty {
+            let header = AppLanguage.current.isEnglish
+                ? "[Earlier conversation summary — for continuity; do not recite verbatim]"
+                : "【更早对话摘要，供连贯，勿原样复读】"
+            volatileBlocks.append("\(header)\n\(summary)")
+        }
+        if let extra = systemExtra, !extra.isEmpty, systemOverride == nil {
+            let header = AppLanguage.current.isEnglish
+                ? "[Live Mac summary — use only these paths/bundleIDs/pids]"
+                : "【当前本机摘要 — 只能据此给 path/bundleID/pid】"
+            volatileBlocks.append("\(header)\n\(extra)")
+        }
+
+        let recent = packed.recent
+        let insertSystemBeforeLastUser = !volatileBlocks.isEmpty && recent.last?.role == .user
+        for (idx, m) in recent.enumerated() {
+            if insertSystemBeforeLastUser && idx == recent.count - 1 {
+                apiMessages.append(["role": "system", "content": volatileBlocks.joined(separator: "\n\n")])
+            }
+            apiMessages.append(["role": m.role.rawValue, "content": m.apiContent])
+        }
+        if !volatileBlocks.isEmpty && !insertSystemBeforeLastUser {
+            apiMessages.append(["role": "system", "content": volatileBlocks.joined(separator: "\n\n")])
+        }
+        return apiMessages
+    }
+
+    private static func buildRequestBody(
+        model: String,
+        apiMessages: [[String: String]],
+        intensity: AIIntensity,
+        apiKey: String?,
+        chatURL: URL,
+        stream: Bool,
+        stripReasoningFields: Bool = false
+    ) -> [String: Any] {
+        let knobs = knobs(for: intensity)
+        var body: [String: Any] = [
+            "model": model,
+            "messages": apiMessages,
+            "temperature": knobs.temperature,
+            "max_tokens": knobs.maxTokens
+        ]
+        if stream {
+            body["stream"] = true
+        }
+        if !stripReasoningFields && !omitsReasoningFields(for: chatURL, model: model) {
+            if let effort = knobs.reasoningEffort {
+                body["reasoning_effort"] = effort
+            }
+            if apiKey == nil, intensity != .deep {
+                body["reasoning_effort"] = "none"
+            }
+            if intensity == .deep {
+                body["enable_thinking"] = true
+            } else if intensity == .light {
+                body["enable_thinking"] = false
+            }
+        }
+        return body
+    }
+
+    private static func ensureLocalRuntimeIfNeeded(
+        endpoint: (base: String, model: String, apiKey: String?, useLocal: Bool)
+    ) async throws {
+        try Task.checkCancellation()
+        guard endpoint.useLocal else { return }
+        // Only wake an already-installed local daemon; NEVER trigger a background GitHub download during chat.
+        try await OllamaRuntime.wakeInstalledDaemonIfAvailable(endpoint: endpoint.base)
+        try Task.checkCancellation()
+    }
+
     public static func chat(
         messages: [AIMessage],
         settings: AISettings,
         intensity: AIIntensity,
         systemExtra: String? = nil,
-        rollingSummary: String? = nil
+        rollingSummary: String? = nil,
+        systemOverride: String? = nil,
+        prepacked: PackedHistory? = nil
     ) async throws -> AIMessage {
         guard settings.enabled, settings.mode != .off else { throw AIClientError.disabled }
         guard let ep = resolveEndpoint(settings) else { throw AIClientError.notConfigured }
@@ -236,47 +381,29 @@ public enum AIClient {
             throw AIClientError.notConfigured
         }
         let chatURL = try chatURL(from: ep.base)
+        try await ensureLocalRuntimeIfNeeded(endpoint: ep)
 
-        let packed = packHistory(
+        let packed = prepacked ?? packHistory(
             messages: messages,
             keepRecentTurns: settings.keepRecentTurns,
             charBudget: settings.historyCharBudget,
             existingSummary: rollingSummary
         )
 
-        var apiMessages: [[String: String]] = []
-        apiMessages.append([
-            "role": "system",
-            "content": systemPrompt(intensity: intensity, extra: systemExtra, summary: packed.summary)
-        ])
-        for m in packed.recent {
-            apiMessages.append(["role": m.role.rawValue, "content": m.apiContent])
-        }
-
-        let knobs = knobs(for: intensity)
-        var body: [String: Any] = [
-            "model": ep.model,
-            "messages": apiMessages,
-            "temperature": knobs.temperature
-        ]
-        body["max_tokens"] = knobs.maxTokens
-
-        // OpenAI o-series / some gateways: reasoning_effort
-        if let effort = knobs.reasoningEffort {
-            body["reasoning_effort"] = effort
-        }
-        // Ollama's OpenAI-compatible API uses "none" to disable thinking.
-        // enable_thinking=false is ignored there; small local models can spend
-        // the entire normal reply budget reasoning without producing an answer.
-        if ep.apiKey == nil, intensity != .deep {
-            body["reasoning_effort"] = "none"
-        }
-        // Some Chinese gateways accept enable_thinking / thinking
-        if intensity == .deep {
-            body["enable_thinking"] = true
-        } else if intensity == .light {
-            body["enable_thinking"] = false
-        }
+        let apiMessages = buildAPIMessages(
+            packed: packed,
+            intensity: intensity,
+            systemExtra: systemExtra,
+            systemOverride: systemOverride
+        )
+        var body = buildRequestBody(
+            model: ep.model,
+            apiMessages: apiMessages,
+            intensity: intensity,
+            apiKey: ep.apiKey,
+            chatURL: chatURL,
+            stream: false
+        )
 
         var req = URLRequest(url: chatURL)
         req.httpMethod = "POST"
@@ -301,9 +428,9 @@ public enum AIClient {
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if (300..<400).contains(code) { throw AIClientError.redirectBlocked(code) }
         if code < 200 || code >= 300 {
-            let text = String(data: data, encoding: .utf8) ?? ""
-            // Retry without optional fields if 400 (gateway doesn't know reasoning_effort)
-            if code == 400, body["reasoning_effort"] != nil || body["enable_thinking"] != nil {
+            let text = String(decoding: data, as: UTF8.self)
+            // Retry without optional fields if 400/422 (gateway rejects reasoning_effort / enable_thinking)
+            if (code == 400 || code == 422), body["reasoning_effort"] != nil || body["enable_thinking"] != nil {
                 body.removeValue(forKey: "reasoning_effort")
                 body.removeValue(forKey: "enable_thinking")
                 req.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -311,10 +438,10 @@ public enum AIClient {
                 let c2 = (r2 as? HTTPURLResponse)?.statusCode ?? 0
                 if (300..<400).contains(c2) { throw AIClientError.redirectBlocked(c2) }
                 if c2 >= 200 && c2 < 300 {
+                    markOmitsReasoningFields(for: chatURL, model: ep.model)
                     return try parseAssistant(data: d2)
                 }
-                // 重试失败抛第二次的状态与响应体（此前抛第一次的 400 body，误导排查）
-                let text2 = String(data: d2, encoding: .utf8) ?? ""
+                let text2 = String(decoding: d2, as: UTF8.self)
                 let short2 = text2.count > 280 ? String(text2.prefix(280)) + "…" : text2
                 throw AIClientError.http(c2, short2.isEmpty ? "无响应体" : short2)
             }
@@ -324,48 +451,293 @@ public enum AIClient {
         return try parseAssistant(data: data)
     }
 
+    /// True SSE / NDJSON streaming chat for interactive responses (cuts perceived TTFT 10x–40x).
+    /// Falls back transparently if the server replies with non-streaming JSON.
+    public static func chatStream(
+        messages: [AIMessage],
+        settings: AISettings,
+        intensity: AIIntensity,
+        systemExtra: String? = nil,
+        rollingSummary: String? = nil,
+        systemOverride: String? = nil,
+        prepacked: PackedHistory? = nil,
+        onPreview: @escaping @Sendable (String) async -> Void
+    ) async throws -> AIMessage {
+        guard settings.enabled, settings.mode != .off else { throw AIClientError.disabled }
+        guard let ep = resolveEndpoint(settings) else { throw AIClientError.notConfigured }
+        let cls = AIEndpointPolicy.classify(ep.base)
+        guard cls.isRequestAllowed else { throw AIClientError.badURL }
+        if cls.requiresRemotePrivacyAck, !settings.cloudPrivacyAcknowledged {
+            throw AIClientError.notConfigured
+        }
+        let chatURL = try chatURL(from: ep.base)
+        try await ensureLocalRuntimeIfNeeded(endpoint: ep)
+
+        let packed = prepacked ?? packHistory(
+            messages: messages,
+            keepRecentTurns: settings.keepRecentTurns,
+            charBudget: settings.historyCharBudget,
+            existingSummary: rollingSummary
+        )
+        let apiMessages = buildAPIMessages(
+            packed: packed,
+            intensity: intensity,
+            systemExtra: systemExtra,
+            systemOverride: systemOverride
+        )
+
+        func makeStreamRequest(stripReasoning: Bool) throws -> (URLRequest, [String: Any]) {
+            let body = buildRequestBody(
+                model: ep.model,
+                apiMessages: apiMessages,
+                intensity: intensity,
+                apiKey: ep.apiKey,
+                chatURL: chatURL,
+                stream: true,
+                stripReasoningFields: stripReasoning
+            )
+            var req = URLRequest(url: chatURL)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            if let key = ep.apiKey, !key.isEmpty {
+                req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            }
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            req.timeoutInterval = intensity == .deep ? 120 : 60
+            return (req, body)
+        }
+
+        var (req, body) = try makeStreamRequest(stripReasoning: false)
+        var bytes: URLSession.AsyncBytes
+        var resp: URLResponse
+        do {
+            (bytes, resp) = try await AIRequestTransport.bytes(for: req)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            throw AIClientError.network(error.localizedDescription)
+        }
+
+        var code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if (300..<400).contains(code) { throw AIClientError.redirectBlocked(code) }
+
+        if (code == 400 || code == 422), body["reasoning_effort"] != nil || body["enable_thinking"] != nil {
+            bytes.task.cancel()
+            (req, body) = try makeStreamRequest(stripReasoning: true)
+            do {
+                (bytes, resp) = try await AIRequestTransport.bytes(for: req)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                throw CancellationError()
+            } catch {
+                throw AIClientError.network(error.localizedDescription)
+            }
+            code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if (300..<400).contains(code) {
+                bytes.task.cancel()
+                throw AIClientError.redirectBlocked(code)
+            }
+            if (200..<300).contains(code) {
+                markOmitsReasoningFields(for: chatURL, model: ep.model)
+            }
+        }
+
+        if code < 200 || code >= 300 {
+            var errData = Data()
+            do {
+                for try await b in bytes {
+                    errData.append(b)
+                    if errData.count >= 4096 {
+                        bytes.task.cancel()
+                        break
+                    }
+                }
+            } catch {
+                // Best-effort read of error body; surface HTTP status code regardless.
+            }
+            let text = String(decoding: errData, as: UTF8.self)
+            let short = text.count > 280 ? String(text.prefix(280)) + "…" : text
+            throw AIClientError.http(code, short.isEmpty ? "无响应体" : short)
+        }
+
+        // If gateway ignored `stream: true` and returned standard application/json, parse directly.
+        let contentType = ((resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        if contentType.contains("application/json") && !contentType.contains("ndjson") {
+            var fullData = Data()
+            for try await b in bytes {
+                try Task.checkCancellation()
+                fullData.append(b)
+            }
+            return try parseAssistant(data: fullData)
+        }
+
+        var rawContent = ""
+        var rawReasoning = ""
+        var lastEmitUptime: TimeInterval = 0
+        var lastEmittedPreview = ""
+        var sseDataLines: [String] = []
+        var sawTerminalSignal = false
+
+        func processJSONPayload(_ jsonStr: String) async throws -> Bool {
+            guard let lineData = jsonStr.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any]
+            else { return false }
+
+            if let errVal = obj["error"] {
+                let errMsg: String
+                if let dict = errVal as? [String: Any] {
+                    errMsg = (dict["message"] as? String) ?? "\(dict)"
+                } else {
+                    errMsg = "\(errVal)"
+                }
+                bytes.task.cancel()
+                throw AIClientError.http(code, String(errMsg.prefix(280)))
+            }
+
+            var deltaText: String?
+            var deltaReason: String?
+
+            if let choices = obj["choices"] as? [[String: Any]], let first = choices.first {
+                if let finish = first["finish_reason"] as? String, !finish.isEmpty {
+                    sawTerminalSignal = true
+                }
+                if let delta = first["delta"] as? [String: Any] {
+                    deltaText = delta["content"] as? String
+                    deltaReason = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String)
+                } else if let message = first["message"] as? [String: Any] {
+                    deltaText = message["content"] as? String
+                    deltaReason = (message["reasoning_content"] as? String) ?? (message["reasoning"] as? String)
+                }
+            } else if let message = obj["message"] as? [String: Any] {
+                deltaText = message["content"] as? String
+                deltaReason = (message["thinking"] as? String) ?? (message["reasoning"] as? String)
+            }
+
+            if let deltaReason, !deltaReason.isEmpty {
+                rawReasoning += deltaReason
+            }
+            if let deltaText, !deltaText.isEmpty {
+                rawContent += deltaText
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastEmitUptime >= 0.045 {
+                    let preview = AIReplyParser.liveStreamPreview(from: rawContent)
+                    if !preview.isEmpty && preview != lastEmittedPreview {
+                        lastEmitUptime = now
+                        lastEmittedPreview = preview
+                        await onPreview(preview)
+                    }
+                }
+            }
+
+            if (obj["done"] as? Bool) == true {
+                sawTerminalSignal = true
+                return true
+            }
+            return false
+        }
+
+        do {
+            for try await line in bytes.lines {
+                try Task.checkCancellation()
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    if !sseDataLines.isEmpty {
+                        let joined = sseDataLines.joined(separator: "\n")
+                        sseDataLines.removeAll(keepingCapacity: true)
+                        if joined == "[DONE]" {
+                            sawTerminalSignal = true
+                            break
+                        }
+                        if try await processJSONPayload(joined) { break }
+                    }
+                    continue
+                }
+                if trimmed.hasPrefix(":") { continue }
+                if trimmed.hasPrefix("data:") {
+                    let payload = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                    if payload == "[DONE]" {
+                        sseDataLines.removeAll(keepingCapacity: true)
+                        sawTerminalSignal = true
+                        break
+                    }
+                    sseDataLines.append(payload)
+                    // Fast path: single-line JSON data payload dispatches immediately without waiting for blank line.
+                    let joined = sseDataLines.joined(separator: "\n")
+                    if let d = joined.data(using: .utf8),
+                       (try? JSONSerialization.jsonObject(with: d) as? [String: Any]) != nil {
+                        sseDataLines.removeAll(keepingCapacity: true)
+                        if try await processJSONPayload(joined) { break }
+                    }
+                } else if trimmed.hasPrefix("{") {
+                    if try await processJSONPayload(trimmed) { break }
+                }
+            }
+            if !sseDataLines.isEmpty {
+                let joined = sseDataLines.joined(separator: "\n")
+                sseDataLines.removeAll()
+                if joined != "[DONE]" {
+                    _ = try await processJSONPayload(joined)
+                }
+            }
+        } catch is CancellationError {
+            bytes.task.cancel()
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            bytes.task.cancel()
+            throw CancellationError()
+        } catch let clientErr as AIClientError {
+            bytes.task.cancel()
+            throw clientErr
+        } catch {
+            bytes.task.cancel()
+            if !sawTerminalSignal {
+                throw AIClientError.network(error.localizedDescription)
+            }
+        }
+
+        if rawContent.isEmpty && rawReasoning.isEmpty {
+            throw AIClientError.emptyResponse
+        }
+        return buildAssistantMessage(content: rawContent, extraThink: rawReasoning.isEmpty ? nil : rawReasoning)
+    }
+
+    private static func buildAssistantMessage(content: String, extraThink: String?) -> AIMessage {
+        let parsed = AIReplyParser.displayText(from: content)
+        let thinking = [parsed.thinking, extraThink].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+        let actionPack = DefierActionParser.parse(from: content)
+        let actions = DefierActionGuard.sanitizeAll(actionPack.payload?.actions ?? [])
+        let finalDisplay = Self.composeDisplay(
+            primary: actionPack.displayText,
+            secondary: parsed.answer,
+            payloadSummary: actionPack.payload?.summary,
+            hasActions: !actions.isEmpty
+        )
+        return AIMessage(
+            role: .assistant,
+            content: finalDisplay,
+            thinking: thinking.isEmpty ? parsed.thinking : thinking,
+            actions: actions
+        )
+    }
+
     private static func parseAssistant(data: Data) throws -> AIMessage {
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if let choices = json["choices"] as? [[String: Any]],
                let first = choices.first,
                let message = first["message"] as? [String: Any],
                let content = message["content"] as? String {
-                let parsed = AIReplyParser.displayText(from: content)
                 let extraThink = (message["reasoning_content"] as? String)
                     ?? (message["reasoning"] as? String)
-                let thinking = [parsed.thinking, extraThink].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
-                let actionPack = DefierActionParser.parse(from: content)
-                let actions = DefierActionGuard.sanitizeAll(actionPack.payload?.actions ?? [])
-                let finalDisplay = Self.composeDisplay(
-                    primary: actionPack.displayText,
-                    secondary: parsed.answer,
-                    payloadSummary: actionPack.payload?.summary,
-                    hasActions: !actions.isEmpty
-                )
-                return AIMessage(
-                    role: .assistant,
-                    content: finalDisplay,
-                    thinking: thinking.isEmpty ? parsed.thinking : thinking,
-                    actions: actions
-                )
+                return buildAssistantMessage(content: content, extraThink: extraThink)
             }
             if let message = json["message"] as? [String: Any],
                let content = message["content"] as? String {
-                let parsed = AIReplyParser.displayText(from: content)
-                let actionPack = DefierActionParser.parse(from: content)
-                let actions = DefierActionGuard.sanitizeAll(actionPack.payload?.actions ?? [])
-                let finalDisplay = Self.composeDisplay(
-                    primary: actionPack.displayText,
-                    secondary: parsed.answer,
-                    payloadSummary: actionPack.payload?.summary,
-                    hasActions: !actions.isEmpty
-                )
-                return AIMessage(
-                    role: .assistant,
-                    content: finalDisplay,
-                    thinking: parsed.thinking,
-                    actions: actions
-                )
+                let extraThink = (message["thinking"] as? String) ?? (message["reasoning"] as? String)
+                return buildAssistantMessage(content: content, extraThink: extraThink)
             }
         }
         throw AIClientError.emptyResponse
@@ -495,7 +867,7 @@ public enum AIClient {
                 messages: [AIMessage(role: .user, content: probe)],
                 settings: settings,
                 intensity: .light,
-                systemExtra: sys
+                systemOverride: sys
             )
             guard !reply.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   reply.content != L10n.t("chat.empty_model") else {

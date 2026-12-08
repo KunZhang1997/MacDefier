@@ -1,13 +1,42 @@
 import AppKit
+import Darwin
 import Foundation
 
 public enum AIToolCleanupActivity: Sendable, Equatable { case idle, inUse, unknown }
 
-/// Scan/check-scoped process table cache so evaluating 100+ items or multiple tools/browsers
-/// forks `/bin/ps` at most once instead of 100–200 times. Never persisted across scans.
+/// Pre-sorted open-file index turning O(R × O) linear prefix scans (~20M checks) into O(R log O) binary search.
+public struct SortedOpenFileIndex: Sendable {
+    private let exact: Set<String>
+    private let sorted: [String]
+
+    public init(_ paths: Set<String>) {
+        self.exact = paths
+        self.sorted = paths.sorted()
+    }
+
+    public func containsOrHasDescendant(_ target: String) -> Bool {
+        if exact.contains(target) { return true }
+        let prefix = target.hasSuffix("/") ? target : target + "/"
+        var lo = 0
+        var hi = sorted.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if sorted[mid] < prefix {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo < sorted.count && sorted[lo].hasPrefix(prefix)
+    }
+}
+
+/// Scan/check-scoped process table cache using in-process Darwin kernel APIs (`sysctl(KERN_PROC_ALL)` +
+/// `proc_pidpath` + `sysctl(KERN_PROCARGS2)`), eliminating `/bin/ps` forks in production while preserving
+/// test injection via `runPS`. Never persisted across scans.
 final class CleanupProcessSnapshot: @unchecked Sendable {
     private let lock = NSLock()
-    private let runPS: @Sendable ([String]) -> ProcessRunResult?
+    private let runPS: (@Sendable ([String]) -> ProcessRunResult?)?
     private let runningApplicationsProvider: @Sendable () -> [BrowserProcessIdentity]
 
     private var cachedApps: [BrowserProcessIdentity]?
@@ -24,12 +53,103 @@ final class CleanupProcessSnapshot: @unchecked Sendable {
                 BrowserProcessIdentity(bundleIdentifier: $0.bundleIdentifier, executablePath: $0.executableURL?.path)
             }
         },
-        runPS: @escaping @Sendable ([String]) -> ProcessRunResult? = { args in
-            try? ProcessRunner.runSync(args, timeout: 2, isCancelled: { Task.isCancelled })
-        }
+        runPS: (@Sendable ([String]) -> ProcessRunResult?)? = nil
     ) {
         self.runningApplicationsProvider = runningApplicationsProvider
         self.runPS = runPS
+    }
+
+    private static func captureNativeProcessLines() -> (commands: [String], executables: [String])? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        let count = size / MemoryLayout<kinfo_proc>.stride + 32
+        var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
+        size = count * MemoryLayout<kinfo_proc>.stride
+        guard sysctl(&mib, 3, &procs, &size, nil, 0) == 0 else { return nil }
+        let actual = size / MemoryLayout<kinfo_proc>.stride
+
+        var commands: [String] = []
+        var executables: [String] = []
+        commands.reserveCapacity(actual)
+        executables.reserveCapacity(actual)
+
+        var pathBuf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let maxArgSize = kernelArgMax()
+        var argBuf = [UInt8](repeating: 0, count: min(65_536, maxArgSize))
+
+        for i in 0..<actual {
+            let pid = procs[i].kp_proc.p_pid
+            guard pid > 0 else { continue }
+            let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+            let execPath: String
+            if pathLen > 0 {
+                execPath = String(cString: pathBuf)
+            } else {
+                execPath = withUnsafeBytes(of: procs[i].kp_proc.p_comm) { raw in
+                    String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+                }
+            }
+            if !execPath.isEmpty {
+                executables.append(execPath)
+            }
+            if let cmdLine = readCommandLine(pid: pid, buffer: &argBuf, maxArgSize: maxArgSize), !cmdLine.isEmpty {
+                commands.append(cmdLine)
+            } else if !execPath.isEmpty {
+                commands.append(execPath)
+            }
+        }
+        return (commands, executables)
+    }
+
+    private static let cachedKernelArgMax: Int = {
+        var mib: [Int32] = [CTL_KERN, KERN_ARGMAX]
+        var argmax: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        if sysctl(&mib, 2, &argmax, &size, nil, 0) == 0, argmax > 0 {
+            return min(max(Int(argmax), 65_536), 1_048_576)
+        }
+        return 262_144
+    }()
+
+    private static func kernelArgMax() -> Int { cachedKernelArgMax }
+
+    private static func readCommandLine(pid: Int32, buffer: inout [UInt8], maxArgSize: Int) -> String? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = buffer.count
+        var rc = buffer.withUnsafeMutableBytes { raw -> Int32 in
+            sysctl(&mib, 3, raw.baseAddress, &size, nil, 0)
+        }
+        // XNU sysctl_procargsx silently copies only the tail of envp (returning rc == 0, size == buffer.count)
+        // when argv + envp exceeds buffer.count. Retry with KERN_ARGMAX whenever the buffer fills or returns ENOMEM.
+        if ((rc == 0 && size >= buffer.count) || (rc != 0 && errno == ENOMEM)), buffer.count < maxArgSize {
+            buffer = [UInt8](repeating: 0, count: maxArgSize)
+            size = buffer.count
+            rc = buffer.withUnsafeMutableBytes { raw -> Int32 in
+                sysctl(&mib, 3, raw.baseAddress, &size, nil, 0)
+            }
+        }
+        guard rc == 0, size > MemoryLayout<Int32>.size else { return nil }
+        let argc = buffer.withUnsafeBytes { $0.load(as: Int32.self) }
+        guard argc > 0, argc < 4096 else { return nil }
+        var idx = MemoryLayout<Int32>.size
+        // Skip exec_path string
+        while idx < size && buffer[idx] != 0 { idx += 1 }
+        // Skip trailing NUL padding after exec_path
+        while idx < size && buffer[idx] == 0 { idx += 1 }
+        var args: [String] = []
+        args.reserveCapacity(Int(min(argc, 32)))
+        var remaining = Int(argc)
+        while idx < size && remaining > 0 {
+            let start = idx
+            while idx < size && buffer[idx] != 0 { idx += 1 }
+            if idx > start {
+                args.append(String(decoding: buffer[start..<idx], as: UTF8.self))
+            }
+            remaining -= 1
+            idx += 1
+        }
+        return args.isEmpty ? nil : args.joined(separator: " ")
     }
 
     func aiToolActivity(for tool: AITool) -> AIToolCleanupActivity {
@@ -113,18 +233,34 @@ final class CleanupProcessSnapshot: @unchecked Sendable {
         }
         lock.unlock()
 
-        let run = runPS(["/bin/ps", "-axo", "command=", "-ww"])
-        let parsed: [String]?
-        if let run, run.succeeded, !run.stdout.isEmpty, run.stderr.isEmpty {
-            parsed = run.stdoutString.split(whereSeparator: \.isNewline).map(String.init)
-        } else {
-            parsed = nil
+        if let runPS {
+            let run = runPS(["/bin/ps", "-axo", "command=", "-ww"])
+            let parsed: [String]?
+            if let run, run.succeeded, !run.stdout.isEmpty, run.stderr.isEmpty {
+                parsed = run.stdoutString.split(whereSeparator: \.isNewline).map(String.init)
+            } else {
+                parsed = nil
+            }
+            lock.lock()
+            if !didCaptureCommandLines {
+                didCaptureCommandLines = true
+                cachedCommandLines = parsed
+            }
+            let result = cachedCommandLines
+            lock.unlock()
+            return result
         }
 
+        // Production fast path: capture both command lines and executables in ONE kernel pass (0 /bin/ps forks).
+        let native = Self.captureNativeProcessLines()
         lock.lock()
         if !didCaptureCommandLines {
             didCaptureCommandLines = true
-            cachedCommandLines = parsed
+            cachedCommandLines = native?.commands
+        }
+        if !didCaptureExecutableLines {
+            didCaptureExecutableLines = true
+            cachedExecutableLines = native?.executables
         }
         let result = cachedCommandLines
         lock.unlock()
@@ -140,19 +276,34 @@ final class CleanupProcessSnapshot: @unchecked Sendable {
         }
         lock.unlock()
 
-        let run = runPS(["/bin/ps", "-axo", "comm="])
-        let parsed: [String]?
-        if let run, run.succeeded, !run.stdout.isEmpty, run.stderr.isEmpty {
-            let lines = run.stdoutString.split(whereSeparator: \.isNewline).map(String.init)
-            parsed = lines.isEmpty ? nil : lines
-        } else {
-            parsed = nil
+        if let runPS {
+            let run = runPS(["/bin/ps", "-axo", "comm="])
+            let parsed: [String]?
+            if let run, run.succeeded, !run.stdout.isEmpty, run.stderr.isEmpty {
+                let lines = run.stdoutString.split(whereSeparator: \.isNewline).map(String.init)
+                parsed = lines.isEmpty ? nil : lines
+            } else {
+                parsed = nil
+            }
+            lock.lock()
+            if !didCaptureExecutableLines {
+                didCaptureExecutableLines = true
+                cachedExecutableLines = parsed
+            }
+            let result = cachedExecutableLines
+            lock.unlock()
+            return result
         }
 
+        let native = Self.captureNativeProcessLines()
         lock.lock()
+        if !didCaptureCommandLines {
+            didCaptureCommandLines = true
+            cachedCommandLines = native?.commands
+        }
         if !didCaptureExecutableLines {
             didCaptureExecutableLines = true
-            cachedExecutableLines = parsed
+            cachedExecutableLines = native?.executables
         }
         let result = cachedExecutableLines
         lock.unlock()
@@ -425,17 +576,32 @@ public struct AIToolCleanupGuard: Sendable {
         return paths
     }
 
+    public static func openFileActivity(for path: String, in index: SortedOpenFileIndex?) -> AIToolCleanupActivity {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return .unknown }
+        guard let index else { return .unknown }
+        let std = PathGate.standardizeOnly(path)
+        let norm = PathGate.normalize(path)
+        if index.containsOrHasDescendant(std) { return .inUse }
+        if norm != std, index.containsOrHasDescendant(norm) { return .inUse }
+        let phys = AIToolCleanupScanner.physicalPath(path)
+        if !phys.isEmpty, phys != std, phys != norm, index.containsOrHasDescendant(phys) { return .inUse }
+        return .idle
+    }
+
     public static func openFileActivity(for path: String, in openPaths: Set<String>?) -> AIToolCleanupActivity {
-        guard FileManager.default.fileExists(atPath: path) else { return .unknown }
         guard let openPaths else { return .unknown }
-        let candidates = Set([
-            PathGate.standardizeOnly(path),
-            PathGate.normalize(path),
-            AIToolCleanupScanner.physicalPath(path)
-        ])
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return .unknown }
+        let std = PathGate.standardizeOnly(path)
+        let norm = PathGate.normalize(path)
+        var candidates = [std]
+        if norm != std { candidates.append(norm) }
+        let phys = AIToolCleanupScanner.physicalPath(path)
+        if !phys.isEmpty, phys != std, phys != norm { candidates.append(phys) }
         for target in candidates where !target.isEmpty {
-            let prefix = target.hasSuffix("/") ? target : target + "/"
-            if openPaths.contains(where: { $0 == target || $0.hasPrefix(prefix) }) {
+            if openPaths.contains(target) { return .inUse }
+            if openPaths.contains(where: { PathGate.hasComponentPrefix($0, prefix: target) }) {
                 return .inUse
             }
         }

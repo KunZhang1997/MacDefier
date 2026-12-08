@@ -39,6 +39,7 @@ public enum CleanupResourceEvents {
     public static func publish(paths: [String]) {
         let paths = Array(Set(paths)).sorted()
         guard !paths.isEmpty else { return }
+        APFSVolumeIndex.shared.markDirty(paths: paths)
         NotificationCenter.default.post(name: didChange, object: nil, userInfo: ["paths": paths])
     }
 }

@@ -50,7 +50,7 @@ struct LocalModelsPicker: View {
                     }
                 }
             }
-            .frame(maxHeight: 320)
+            .frame(minHeight: 180, idealHeight: 240, maxHeight: 320)
 
             HStack {
                 TextField(L10n.t("settings.local_other_model"), text: $customModel)

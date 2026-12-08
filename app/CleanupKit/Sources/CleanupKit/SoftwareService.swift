@@ -92,8 +92,12 @@ public struct SoftwareTierGroup: Identifiable, Sendable {
 public final class SoftwareService: ObservableObject {
     public static let shared = SoftwareService()
 
-    @Published public private(set) var apps: [InstalledApp] = []
-    @Published public private(set) var cliTools: [CliTool] = []
+    @Published public private(set) var apps: [InstalledApp] = [] {
+        didSet { invalidateAppsCache() }
+    }
+    @Published public private(set) var cliTools: [CliTool] = [] {
+        didSet { cachedFilteredCLITools = nil }
+    }
     @Published public private(set) var userServices: [UserLaunchAgentItem] = []
     @Published public private(set) var isLoading = false
     @Published public private(set) var isSizingApps = false
@@ -110,8 +114,34 @@ public final class SoftwareService: ObservableObject {
     /// Used so stale MainActor callbacks after cancellation can clear the spinner
     /// without clobbering a newer refresh that already re-took ownership.
     private var inventoryLoadingGen: Int = 0
-    @Published public var query: String = ""
-    @Published public var sort: SoftwareSort = .sizeDesc
+    @Published public var query: String = "" {
+        didSet {
+            if query != oldValue {
+                invalidateAppsCache()
+                cachedFilteredCLITools = nil
+            }
+        }
+    }
+    @Published public var sort: SoftwareSort = .sizeDesc {
+        didSet {
+            if sort != oldValue {
+                invalidateAppsCache()
+                cachedFilteredCLITools = nil
+            }
+        }
+    }
+    private var cachedFilteredApps: [InstalledApp]?
+    private var cachedTierGroups: [SoftwareTierGroup]?
+    private var cachedUnmeasuredApps: [InstalledApp]?
+    private var cachedCompletedSizeCount: Int?
+    private var cachedFilteredCLITools: [CliTool]?
+
+    private func invalidateAppsCache() {
+        cachedFilteredApps = nil
+        cachedTierGroups = nil
+        cachedUnmeasuredApps = nil
+        cachedCompletedSizeCount = nil
+    }
     /// Apps list vs CLI tools (UI segment).
     @Published public var listKind: SoftwareListKind = .apps
 
@@ -142,7 +172,8 @@ public final class SoftwareService: ObservableObject {
     }
 
     public func isAppCleaned(_ app: InstalledApp) -> Bool {
-        cleanedAppPaths.contains(PathGate.normalize(app.path)) || cleanedAppPaths.contains(app.path)
+        guard !cleanedAppPaths.isEmpty else { return false }
+        return cleanedAppPaths.contains(app.path) || cleanedAppPaths.contains(PathGate.normalize(app.path))
     }
 
     public func isCLIToolCleaned(_ tool: CliTool) -> Bool {
@@ -150,7 +181,8 @@ public final class SoftwareService: ObservableObject {
     }
 
     public func isServiceTrashed(_ item: UserLaunchAgentItem) -> Bool {
-        trashedServicePaths.contains(item.plistPath) || trashedServicePaths.contains(PathGate.normalize(item.plistPath))
+        guard !trashedServicePaths.isEmpty else { return false }
+        return trashedServicePaths.contains(item.plistPath) || trashedServicePaths.contains(PathGate.normalize(item.plistPath))
     }
 
     public func isServiceActing(_ item: UserLaunchAgentItem) -> Bool {
@@ -173,6 +205,7 @@ public final class SoftwareService: ObservableObject {
     }
 
     public var filtered: [InstalledApp] {
+        if let cachedFilteredApps { return cachedFilteredApps }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         var list = apps
         if !q.isEmpty {
@@ -182,20 +215,24 @@ public final class SoftwareService: ObservableObject {
                     || $0.path.localizedCaseInsensitiveContains(q)
             }
         }
+        let result: [InstalledApp]
         switch sort {
         case .sizeDesc:
-            return list.sorted {
+            result = list.sorted {
                 if $0.totalBytes != $1.totalBytes { return $0.totalBytes > $1.totalBytes }
                 return $0.path.localizedStandardCompare($1.path) == .orderedAscending
             }
         case .nameAsc:
-            return list.sorted {
+            result = list.sorted {
                 $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
             }
         }
+        cachedFilteredApps = result
+        return result
     }
 
     public var filteredCLITools: [CliTool] {
+        if let cachedFilteredCLITools { return cachedFilteredCLITools }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         var list = cliTools
         if !q.isEmpty {
@@ -207,14 +244,17 @@ public final class SoftwareService: ObservableObject {
                     || $0.channel.rawValue.localizedCaseInsensitiveContains(q)
             }
         }
+        let result: [CliTool]
         switch sort {
         case .sizeDesc:
-            return list.sorted { $0.totalBytes > $1.totalBytes }
+            result = list.sorted { $0.totalBytes > $1.totalBytes }
         case .nameAsc:
-            return list.sorted {
+            result = list.sorted {
                 $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
             }
         }
+        cachedFilteredCLITools = result
+        return result
     }
 
     public func filteredServices(query rawQuery: String) -> [UserLaunchAgentItem] {
@@ -238,16 +278,19 @@ public final class SoftwareService: ObservableObject {
 
     /// 按体积分档分组（组内仍尊重当前 sort）。空档不返回。
     public var tierGroups: [SoftwareTierGroup] {
+        if let cachedTierGroups { return cachedTierGroups }
         let list = filtered
         var buckets: [SoftwareSizeTier: [InstalledApp]] = [:]
         for app in list where app.sizeState == .measured || app.sizeState == .partial {
             let t = SoftwareSizeTier.tier(for: app.totalBytes)
             buckets[t, default: []].append(app)
         }
-        return SoftwareSizeTier.allCases.compactMap { tier in
+        let result: [SoftwareTierGroup] = SoftwareSizeTier.allCases.compactMap { tier in
             guard let apps = buckets[tier], !apps.isEmpty else { return nil }
             return SoftwareTierGroup(tier: tier, apps: apps)
         }
+        cachedTierGroups = result
+        return result
     }
 
     public var topBySize: [InstalledApp] {
@@ -255,11 +298,19 @@ public final class SoftwareService: ObservableObject {
     }
 
     public var unmeasuredApps: [InstalledApp] {
-        filtered.filter { $0.sizeState == .pending || $0.sizeState == .unavailable }
+        if let cachedUnmeasuredApps { return cachedUnmeasuredApps }
+        let result = filtered.filter { $0.sizeState == .pending || $0.sizeState == .unavailable }
+        cachedUnmeasuredApps = result
+        return result
     }
 
     /// Attempted items include explicit partial/unavailable results, never just nonzero sizes.
-    public var completedSizeCount: Int { apps.filter { $0.sizeState != .pending }.count }
+    public var completedSizeCount: Int {
+        if let cachedCompletedSizeCount { return cachedCompletedSizeCount }
+        let count = apps.filter { $0.sizeState != .pending }.count
+        cachedCompletedSizeCount = count
+        return count
+    }
 
     /// When last inventory finished.
     @Published public private(set) var lastInventoryAt: Date?
@@ -416,9 +467,8 @@ public final class SoftwareService: ObservableObject {
                     else { return }
                     self.apps[index] = updated
                 }
-                // Bound UI re-sorts and give other disk scans a chance to acquire the permit.
-                do { try await Task.sleep(nanoseconds: 100_000_000) }
-                catch { return }
+                // Yield cooperatively so higher-priority scans/UI work stay responsive without burning 100ms × N dead sleep.
+                await Task.yield()
             }
             await MainActor.run {
                 guard self.sizeGeneration == gen else { return }
@@ -435,8 +485,16 @@ public final class SoftwareService: ObservableObject {
         appScanJourney.complete("scan.stage.verify", count: apps.count)
         appScanJourney.finish(partial: incomplete)
         if testInventoryHandler == nil {
-            SoftwareScanStore.save(apps: apps, sort: sort, aiNarrative: aiNarrative,
-                                   usedAI: usedAI, aiError: lastAIError, previewActions: aiPreviewActions)
+            let appsCopy = apps
+            let sortCopy = sort
+            let narrativeCopy = aiNarrative
+            let usedAICopy = usedAI
+            let errorCopy = lastAIError
+            let actionsCopy = aiPreviewActions
+            Task.detached(priority: .utility) {
+                SoftwareScanStore.save(apps: appsCopy, sort: sortCopy, aiNarrative: narrativeCopy,
+                                       usedAI: usedAICopy, aiError: errorCopy, previewActions: actionsCopy)
+            }
         }
     }
 

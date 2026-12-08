@@ -304,4 +304,220 @@ final class DiagnosticMemoryTests: XCTestCase {
         let idleSimReport = DiagnosticScanEngine.buildReport(snapshot: idleSimSnap, junkBytes: 0, apps: [], now: now)
         XCTAssertFalse(idleSimReport.findings.contains { $0.id == "simulator-running" })
     }
+
+    @MainActor
+    func testRunawayRendererFindingsGroupCleanlyAndSuppressDuplicateFamilyCPU() {
+        let now = Date()
+        let disk = DiskVolume(name: "Macintosh HD", path: "/", total: 500 * 1_000_000_000, free: 200 * 1_000_000_000, kind: .system)
+        var cpu = CPULoad(sampledAt: now)
+        cpu.totalUsage = 0.92
+        let ram = RAMUsage(
+            total: 64 * 1_073_741_824,
+            used: 40 * 1_073_741_824,
+            free: 24 * 1_073_741_824,
+            swap: .init(total: 2 * 1_073_741_824, used: 500 * 1_048_576, free: 1_500 * 1_048_576, isAvailable: true),
+            pressure: .init(level: 1, value: .normal),
+            sampledAt: now
+        )
+
+        let appPath = "/Applications/Antigravity.app"
+        let execPath = "/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper (Renderer).app/Contents/MacOS/Antigravity Helper (Renderer)"
+        let runaways: [RunawayProcessFinding] = [87776, 87770, 87570].map { pid in
+            RunawayProcessFinding(
+                identity: MonitoredProcessIdentity(
+                    pid: pid,
+                    startSeconds: 1_700_000_000,
+                    startMicroseconds: 0,
+                    executable: execPath,
+                    appPath: appPath,
+                    bundleID: "com.google.antigravity",
+                    ownerName: "Antigravity"
+                ),
+                appName: "Antigravity",
+                role: .rendererHelper,
+                remediation: .terminateRendererSubprocess,
+                cpuUsage: 104.0,
+                cumulativeCPUSeconds: 12.5 * 3600,
+                elapsedSeconds: 12.6 * 3600,
+                footprintBytes: 480 * 1_048_576,
+                diskReadBytesPerSec: 0,
+                diskWriteBytesPerSec: 0,
+                averageCoreBurnRatio: 0.99,
+                observedHighSeconds: 0,
+                hostRootPID: 47485
+            )
+        }
+
+        var snapshot = MonitorSnapshot(
+            cpu: cpu,
+            ram: ram,
+            runawayProcesses: runaways,
+            disks: [disk],
+            disksSampledAt: now,
+            runawayProcessesSampledAt: now
+        )
+        snapshot.processFamilies = [
+            ProcessFamilySummary(
+                id: "app:\(appPath)",
+                name: "Antigravity",
+                kind: .userApp,
+                processCount: 10,
+                footprintBytes: 3.5 * 1_073_741_824,
+                cpuUsage: 340.0,
+                rootPID: 47485,
+                appPath: appPath,
+                bundleID: "com.google.antigravity"
+            )
+        ]
+        snapshot.processFamiliesSampledAt = now
+
+        let report = DiagnosticScanEngine.buildReport(snapshot: snapshot, junkBytes: 0, apps: [], now: now)
+        let runawayFindings = report.findings.filter { $0.id.hasPrefix("runaway-renderers-") }
+        XCTAssertEqual(runawayFindings.count, 1, "Multiple runaway renderers of the same app should group into one actionable card")
+        XCTAssertEqual(runawayFindings.first?.severity, .high)
+        XCTAssertEqual(runawayFindings.first?.action, .terminateRunawayRenderers)
+        XCTAssertEqual(runawayFindings.first?.runawayTargets.count, 3)
+        XCTAssertFalse(
+            report.findings.contains { $0.id == "family-cpu-app:\(appPath)" },
+            "Generic family-cpu finding must be suppressed when a surgical runaway-renderers card already covers the app"
+        )
+
+        let ctx = DiagnosticScanEngine.contextText(for: report, snapshot: snapshot)
+        XCTAssertTrue(ctx.contains("Antigravity"))
+        XCTAssertTrue(ctx.contains("87776"))
+        XCTAssertFalse(Format.cpuBurnDuration(12.5 * 3600).isEmpty)
+
+        // Adversarial regression 1: partial cleanup (3 -> 1 runaway) must change monitorEvidenceFingerprint
+        var fewerSnap = snapshot
+        fewerSnap.runawayProcesses = Array(runaways.prefix(1))
+        let fewerReport = DiagnosticScanEngine.buildReport(snapshot: fewerSnap, junkBytes: 0, apps: [], now: now)
+        XCTAssertNotEqual(
+            report.monitorEvidenceFingerprint,
+            fewerReport.monitorEvidenceFingerprint,
+            "Changing runaway count must invalidate stale AI interpretations"
+        )
+
+        // Adversarial regression 2: untrusted LLM JSON must NEVER synthesize renderer kills by bare PID
+        let llmJSON = """
+        ```defier-json
+        {"summary":"High CPU","actions":[{"type":"terminate_runaway_renderers","pid":47510,"title":"Kill tab"}]}
+        ```
+        """
+        let parsed = DefierActionParser.parse(from: llmJSON)
+        XCTAssertEqual(parsed.payload?.actions.first?.kind, .openMonitor)
+
+        // Adversarial regression 3: DefierActionGuard must reject bare PID without explicit MonitoredProcessIdentity
+        let bareKill = DefierAction(kind: .terminateRunawayRenderers, title: "Kill", processPID: 47510)
+        let sanitized = DefierActionGuard.sanitize(bareKill)
+        XCTAssertEqual(sanitized.kind, .openMonitor)
+    }
+
+    @MainActor
+    func testGPURunawayAndBackgroundProcessFindingsAndSecurityGuards() {
+        let now = Date()
+        let disk = DiskVolume(name: "Macintosh HD", path: "/", total: 500 * 1_000_000_000, free: 200 * 1_000_000_000, kind: .system)
+        var cpu = CPULoad(sampledAt: now)
+        cpu.totalUsage = 0.35
+        let ram = RAMUsage(
+            total: 64 * 1_073_741_824,
+            used: 32 * 1_073_741_824,
+            free: 32 * 1_073_741_824,
+            swap: .init(total: 2 * 1_073_741_824, used: 200 * 1_048_576, free: 1_800 * 1_048_576, isAvailable: true),
+            pressure: .init(level: 1, value: .normal),
+            sampledAt: now
+        )
+
+        let gpuFindingInput = RunawayProcessFinding(
+            identity: MonitoredProcessIdentity(
+                pid: 47491,
+                startSeconds: 1_700_000_000,
+                startMicroseconds: 0,
+                executable: "/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper",
+                appPath: "/Applications/Antigravity.app",
+                bundleID: "com.google.antigravity",
+                ownerName: "Antigravity"
+            ),
+            appName: "Antigravity",
+            role: .gpuHelper,
+            remediation: .resetGPUProcess,
+            cpuUsage: 18.0,
+            cumulativeCPUSeconds: 1800,
+            gpuUsage: 97.0,
+            cumulativeGPUSeconds: 33.7 * 3600,
+            elapsedSeconds: 36 * 3600,
+            footprintBytes: 640 * 1_048_576,
+            diskReadBytesPerSec: 0,
+            diskWriteBytesPerSec: 0,
+            averageCoreBurnRatio: 0.014,
+            observedHighSeconds: 120,
+            hostRootPID: 47485
+        )
+        let bgFindingInput = RunawayProcessFinding(
+            identity: MonitoredProcessIdentity(
+                pid: 1402,
+                startSeconds: 1_700_000_000,
+                startMicroseconds: 0,
+                executable: "/Applications/Ollama.app/Contents/Resources/llama-server",
+                appPath: "/Applications/Ollama.app",
+                bundleID: "com.electron.ollama",
+                ownerName: "llama-server"
+            ),
+            appName: "llama-server",
+            role: .cliOrHelper,
+            remediation: .terminateBackgroundProcess,
+            cpuUsage: 140.0,
+            cumulativeCPUSeconds: 7200,
+            elapsedSeconds: 8000,
+            footprintBytes: 10 * 1_073_741_824,
+            diskReadBytesPerSec: 0,
+            diskWriteBytesPerSec: 0,
+            averageCoreBurnRatio: 0.90,
+            observedHighSeconds: 300
+        )
+
+        let snapshot = MonitorSnapshot(
+            cpu: cpu,
+            ram: ram,
+            runawayProcesses: [gpuFindingInput, bgFindingInput],
+            disks: [disk],
+            disksSampledAt: now,
+            runawayProcessesSampledAt: now
+        )
+
+        let report = DiagnosticScanEngine.buildReport(snapshot: snapshot, junkBytes: 0, apps: [], now: now)
+        let gpuCard = report.findings.first { $0.id == "runaway-gpu-47491" }
+        XCTAssertNotNil(gpuCard)
+        XCTAssertEqual(gpuCard?.severity, .high)
+        XCTAssertEqual(gpuCard?.action, .resetGPUProcess)
+        XCTAssertEqual(AppNavigator.monitorTab(for: gpuCard), .gpu)
+
+        let bgCard = report.findings.first { $0.id == "runaway-bg-1402" }
+        XCTAssertNotNil(bgCard)
+        XCTAssertEqual(bgCard?.severity, .high)
+        XCTAssertEqual(bgCard?.action, .terminateBackgroundProcess)
+        XCTAssertEqual(AppNavigator.monitorTab(for: bgCard), .cpu)
+
+        let ctx = DiagnosticScanEngine.contextText(for: report, snapshot: snapshot)
+        XCTAssertTrue(ctx.contains("gpuHelper"))
+        XCTAssertTrue(ctx.contains("97% GPU"))
+
+        // Untrusted LLM JSON must NEVER synthesize GPU resets or background process kills
+        let llmJSON = """
+        ```defier-json
+        {"summary":"High GPU","actions":[
+            {"type":"reset_gpu_process","pid":47491,"title":"Reset GPU"},
+            {"type":"terminate_background_process","pid":1402,"title":"Kill bg"}
+        ]}
+        ```
+        """
+        let parsed = DefierActionParser.parse(from: llmJSON)
+        XCTAssertEqual(parsed.payload?.actions.count, 2)
+        XCTAssertTrue(parsed.payload?.actions.allSatisfy { $0.kind == .openMonitor } == true)
+
+        // DefierActionGuard must reject bare-PID GPU reset / background termination without explicit identity
+        let bareGPU = DefierAction(kind: .resetGPUProcess, title: "Reset", processPID: 47491)
+        XCTAssertEqual(DefierActionGuard.sanitize(bareGPU).kind, .openMonitor)
+        let bareBG = DefierAction(kind: .terminateBackgroundProcess, title: "Kill", processPID: 1402)
+        XCTAssertEqual(DefierActionGuard.sanitize(bareBG).kind, .openMonitor)
+    }
 }

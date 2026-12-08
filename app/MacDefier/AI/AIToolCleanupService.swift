@@ -178,7 +178,7 @@ final class AIToolCleanupService: ObservableObject {
                         var all = current
                         var activities: [AITool: AIToolCleanupActivity] = [:]
                         let sharedGuard = AIToolCleanupGuard.capturedSnapshotGuard()
-                        let openPaths = AIToolCleanupGuard.captureOpenFilePaths()
+                        let openIndex = AIToolCleanupGuard.captureOpenFilePaths().map { SortedOpenFileIndex($0) }
                         for index in all.indices where all[index].state == .ready {
                             let item = all[index]
                             let owners: Set<AITool> = Set(
@@ -203,7 +203,7 @@ final class AIToolCleanupService: ObservableObject {
                             }
                             if !item.resources.isEmpty {
                                 let openStates = item.resources.map {
-                                    AIToolCleanupGuard.openFileActivity(for: $0.path, in: openPaths)
+                                    AIToolCleanupGuard.openFileActivity(for: $0.path, in: openIndex)
                                 }
                                 if openStates.contains(.inUse) {
                                     all[index].state = .inUse

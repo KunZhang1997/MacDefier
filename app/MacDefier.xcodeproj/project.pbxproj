@@ -25,7 +25,7 @@
 		3436902280D8BDFB5EF11C28 /* UninstallHelperClient in Frameworks */ = {isa = PBXBuildFile; productRef = 3F1537B8B4D967954341B99B /* UninstallHelperClient */; };
 		35158F6F3E12E64C10BD324C /* MacAppIconArtwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BA3EA2F82FD059BE5199D2C /* MacAppIconArtwork.swift */; };
 		36A966D69F4E960E8D41AB01 /* PetBanter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4E49EB4FDE78743BB26DCF7 /* PetBanter.swift */; };
-		39AD5FF0B8539C36EDD31B51 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = 4B66D561E50C3498D4F5D323 /* ZIPFoundation */; };
+		39AD5FF0B8539C36EDD31B51 /* PetArchiveKit in Frameworks */ = {isa = PBXBuildFile; productRef = 1D804A720609B6536CC22AC8 /* PetArchiveKit */; };
 		3B776331DB3E229BBEEE4B65 /* DiagnosticScanEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4CFFA1EC544002092DBC1E94 /* DiagnosticScanEngine.swift */; };
 		3D362DC25D492E27E67E2B4E /* UsageGuideStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0388FA9D5BB4C4F11672252 /* UsageGuideStateTests.swift */; };
 		3EA957E4D14EA573F22F7CDB /* AISettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = F584F8AD5E697D4DD6EC48A9 /* AISettings.swift */; };
@@ -42,7 +42,6 @@
 		5E837AEFDED8D4A849E54331 /* CleanupKit in Frameworks */ = {isa = PBXBuildFile; productRef = 3D9F256BD40F86E4699F9979 /* CleanupKit */; };
 		5EBCC1ACD5780CFACFEBADCC /* CommandPaletteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC0974A887A31BD3E9573197 /* CommandPaletteView.swift */; };
 		60C13DDE1D590C037FFECC1E /* AIChatViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7275089DC9E0E7ACC367B899 /* AIChatViewModel.swift */; };
-		655EFAC22D64F90FFE608D0D /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 2E35D3F9BE13174FD01BB23D /* Sparkle */; };
 		687E340ABC021FAEC9CE5747 /* PetTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C999D2D5815F2EB9C8B71FC /* PetTypes.swift */; };
 		689A8D71C5584B8725AB0699 /* UninstallHelperCore in Frameworks */ = {isa = PBXBuildFile; productRef = 15DB6523CA7AAC33AD954CC5 /* UninstallHelperCore */; };
 		6ABCB663C4788E7EC6DB3709 /* MacDefierApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF8C8B79FFE60BD9B8835113 /* MacDefierApp.swift */; };
@@ -65,7 +64,7 @@
 		93A59774A8EA25061E880643 /* AppUpdateState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FBABC33BD57BAFF97C9065A /* AppUpdateState.swift */; };
 		95575B8DE5C8ADD636711254 /* CleanupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A786D8E6483C8A3886C2246F /* CleanupView.swift */; };
 		9A3412A709B82EC40449A909 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8747957DBA099F2E4C67497 /* ContentView.swift */; };
-		9D1D229870B547BC39E27395 /* PetArchiveKit in Frameworks */ = {isa = PBXBuildFile; productRef = 1D804A720609B6536CC22AC8 /* PetArchiveKit */; };
+		9D1D229870B547BC39E27395 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 2E35D3F9BE13174FD01BB23D /* Sparkle */; };
 		9F22EB927856CC3A6AC68426 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = C573BB3186C301B644A5EFEE /* AppDelegate.swift */; };
 		A35916C3651B79F5754CFB36 /* MDAIResultCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CC256CCADE0AC4314EA4109 /* MDAIResultCard.swift */; };
 		A37132EFDF93DBD353F9F4E4 /* AIToolCleanupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E559FE8CA7BE9A34BEBA8DD /* AIToolCleanupView.swift */; };
@@ -106,7 +105,6 @@
 		FA8DC5A445A22BA8B7A4C6CA /* AppRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FC32D4DB5FD8A404C588866 /* AppRoute.swift */; };
 		FA9EB927B457AF2B1B1EEFD6 /* LocalizationAndFormatTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C96EB98F8D99771FE9DFE0D /* LocalizationAndFormatTests.swift */; };
 		FBE3E977DD23443A0E02D9B8 /* PetCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9399A07D86F2430D9BF976B7 /* PetCoordinator.swift */; };
-		FCDE61464D70EF09D4179AB0 /* defier-guard-bot.pet.json in Resources */ = {isa = PBXBuildFile; fileRef = D979C43F2C6D314492EAFF2C /* defier-guard-bot.pet.json */; };
 		FF86226853AE1B2C4DB6F86A /* LocalizedCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1642EEB4478C94ECE63D7E39 /* LocalizedCatalog.swift */; };
 /* End PBXBuildFile section */
 
@@ -228,7 +226,6 @@
 		D755F746CC2E0BA08C14DAD5 /* PetLookController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PetLookController.swift; sourceTree = "<group>"; };
 		D81A855AE8E3495540442F41 /* NOTICE */ = {isa = PBXFileReference; path = NOTICE; sourceTree = "<group>"; };
 		D93ECBF1AAFF4F4785672E28 /* MenuBarController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarController.swift; sourceTree = "<group>"; };
-		D979C43F2C6D314492EAFF2C /* defier-guard-bot.pet.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "defier-guard-bot.pet.json"; sourceTree = "<group>"; };
 		DC15799A308BEBEA3992E304 /* PetArchiveKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = PetArchiveKit; path = PetArchiveKit; sourceTree = SOURCE_ROOT; };
 		DC5D5F1ADD926D626BF63DC0 /* WindowChrome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowChrome.swift; sourceTree = "<group>"; };
 		DF8C8B79FFE60BD9B8835113 /* MacDefierApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacDefierApp.swift; sourceTree = "<group>"; };
@@ -254,9 +251,8 @@
 				3436902280D8BDFB5EF11C28 /* UninstallHelperClient in Frameworks */,
 				53B2D31DAFBA352A9233BDD6 /* MonitorKit in Frameworks */,
 				5E837AEFDED8D4A849E54331 /* CleanupKit in Frameworks */,
-				39AD5FF0B8539C36EDD31B51 /* ZIPFoundation in Frameworks */,
-				9D1D229870B547BC39E27395 /* PetArchiveKit in Frameworks */,
-				655EFAC22D64F90FFE608D0D /* Sparkle in Frameworks */,
+				39AD5FF0B8539C36EDD31B51 /* PetArchiveKit in Frameworks */,
+				9D1D229870B547BC39E27395 /* Sparkle in Frameworks */,
 				528A23535FEF747460CDC2A7 /* Collaboration.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -481,17 +477,8 @@
 		CFD0CE80E9E43D542204A062 /* Pet */ = {
 			isa = PBXGroup;
 			children = (
-				D599DE184B9C7006D03F970A /* Samples */,
 			);
 			path = Pet;
-			sourceTree = "<group>";
-		};
-		D599DE184B9C7006D03F970A /* Samples */ = {
-			isa = PBXGroup;
-			children = (
-				D979C43F2C6D314492EAFF2C /* defier-guard-bot.pet.json */,
-			);
-			path = Samples;
 			sourceTree = "<group>";
 		};
 		F99EB1B23949E02FB6D5E12B = {
@@ -531,7 +518,6 @@
 				3F1537B8B4D967954341B99B /* UninstallHelperClient */,
 				18F9162E74F8091F3932F31D /* MonitorKit */,
 				3D9F256BD40F86E4699F9979 /* CleanupKit */,
-				4B66D561E50C3498D4F5D323 /* ZIPFoundation */,
 				1D804A720609B6536CC22AC8 /* PetArchiveKit */,
 				2E35D3F9BE13174FD01BB23D /* Sparkle */,
 			);
@@ -584,7 +570,7 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = YES;
-				LastUpgradeCheck = 1430;
+				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					540609D7BF8538EAA661BB06 = {
 						DevelopmentTeam = "";
@@ -620,9 +606,9 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
+				8312E90315F71BE50CB63E1F /* MacDefierUninstallHelper */,
 				540609D7BF8538EAA661BB06 /* MacDefier */,
 				EC6C94967590502E936434D0 /* MacDefierTests */,
-				8312E90315F71BE50CB63E1F /* MacDefierUninstallHelper */,
 			);
 		};
 /* End PBXProject section */
@@ -636,7 +622,6 @@
 				7A9A5CCAC29A6C07CA61016E /* Localizable.strings in Resources */,
 				6F95CA181C98E4996A3AAB75 /* NOTICE in Resources */,
 				3F1AB91C2E751DFAB92FA2F6 /* Sparkle-LICENSE.txt in Resources */,
-				FCDE61464D70EF09D4179AB0 /* defier-guard-bot.pet.json in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -847,7 +832,10 @@
 				CODE_SIGN_ENTITLEMENTS = MacDefier/MacDefier.entitlements;
 				CODE_SIGN_IDENTITY = "-";
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 0.21;
+				CURRENT_PROJECT_VERSION = 0.22;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEPLOYMENT_POSTPROCESSING = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Config/Info.plist;
@@ -857,12 +845,17 @@
 				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © MacDefier. Monitor sampling adapted from Stats (MIT).";
 				INFOPLIST_KEY_NSPrincipalClass = NSApplication;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
-				MARKETING_VERSION = 0.21;
+				LLVM_LTO = YES_THIN;
+				MARKETING_VERSION = 0.22;
 				PRODUCT_BUNDLE_IDENTIFIER = com.macdefier.app;
 				PRODUCT_MODULE_NAME = MacDefier;
 				PRODUCT_NAME = MacDefier;
 				SDKROOT = macosx;
+				STRIP_INSTALLED_PRODUCT = YES;
+				STRIP_STYLE = "non-global";
+				STRIP_SWIFT_SYMBOLS = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
 			};
 			name = Release;
 		};
@@ -873,16 +866,24 @@
 				CODE_SIGNING_REQUIRED = NO;
 				COMBINE_HIDPI_IMAGES = YES;
 				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEPLOYMENT_POSTPROCESSING = YES;
 				ENABLE_DEBUG_DYLIB = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				LLVM_LTO = YES_THIN;
 				OTHER_CODE_SIGN_FLAGS = "--identifier $(PRODUCT_BUNDLE_IDENTIFIER)";
 				PRODUCT_BUNDLE_IDENTIFIER = "com.macdefier.app.uninstall-helper";
 				PRODUCT_NAME = "MacDefier-UninstallHelper";
 				SDKROOT = macosx;
+				STRIP_INSTALLED_PRODUCT = YES;
+				STRIP_STYLE = all;
+				STRIP_SWIFT_SYMBOLS = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
 			};
 			name = Release;
 		};
@@ -1036,7 +1037,7 @@
 				CODE_SIGN_ENTITLEMENTS = MacDefier/MacDefier.entitlements;
 				CODE_SIGN_IDENTITY = "-";
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 0.21;
+				CURRENT_PROJECT_VERSION = 0.22;
 				ENABLE_HARDENED_RUNTIME = NO;
 				ENABLE_TESTABILITY = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -1047,7 +1048,7 @@
 				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © MacDefier. Monitor sampling adapted from Stats (MIT).";
 				INFOPLIST_KEY_NSPrincipalClass = NSApplication;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
-				MARKETING_VERSION = 0.21;
+				MARKETING_VERSION = 0.22;
 				PRODUCT_BUNDLE_IDENTIFIER = com.macdefier.app.dev;
 				PRODUCT_MODULE_NAME = MacDefier;
 				PRODUCT_NAME = "MacDefier-Dev";
@@ -1156,10 +1157,6 @@
 		3F1537B8B4D967954341B99B /* UninstallHelperClient */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = UninstallHelperClient;
-		};
-		4B66D561E50C3498D4F5D323 /* ZIPFoundation */ = {
-			isa = XCSwiftPackageProductDependency;
-			productName = ZIPFoundation;
 		};
 		8732736199B0BA8F42D93204 /* UninstallHelperIPC */ = {
 			isa = XCSwiftPackageProductDependency;

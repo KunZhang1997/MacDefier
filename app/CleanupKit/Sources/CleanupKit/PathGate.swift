@@ -2,47 +2,238 @@
 // Three gates share hardBlock + normalize; trash must NOT early-true AppDataLocations
 // (inventory roots ≠ deletable). Uninstall .app only when path == allowAppBundle.
 
+import Darwin
 import Foundation
 
 /// Unified path safety for CleanupKit. Prefer these over private copies in executors.
 public enum PathGate {
     private static var fm: FileManager { .default }
-    private static var home: String { fm.homeDirectoryForCurrentUser.path }
+    private static let defaultHome: String = FileManager.default.homeDirectoryForCurrentUser.path
+    private static var home: String { defaultHome }
 
     // MARK: - Normalize
 
-    /// 尽可能解析中间符号链接（leaf 不存在时 Foundation 的 resolvingSymlinksInPath 会原样返回）。
+    /// 尽可能解析中间符号链接（含 leaf 不存在或目标目录不可读的 dangling/EPERM symlink）。
+    /// 使用 POSIX realpath + 反向父目录回退 + 尾段 POSIX readlink，保持与 Foundation URL.resolvingSymlinksInPath()
+    /// 对 `/private/tmp`、`/private/etc` 的一致规范化，同时无跨调用缓存、实时感知 symlink 变更。
     public static func normalize(_ path: String) -> String {
         let standardized = standardizeOnly(path)
-        let full = URL(fileURLWithPath: standardized).resolvingSymlinksInPath().standardizedFileURL.path
-        if full != standardized || fm.fileExists(atPath: standardized) {
-            return full
+        if let resolved = posixRealpathCanonical(standardized) {
+            return resolved
         }
-        // 逐组件解析：allow 根是 symlink 且 leaf 尚不存在时也能落到真实目录
-        var accumulated = ""
-        let parts = (standardized as NSString).pathComponents
-        for (idx, part) in parts.enumerated() {
-            if idx == 0, part == "/" {
-                accumulated = "/"
-                continue
-            }
-            if accumulated == "/" {
-                accumulated = "/" + part
-            } else if accumulated.isEmpty {
-                accumulated = part
+        return normalizeFallback(standardized)
+    }
+
+    @inline(__always)
+    private static func canonicalizePrivatePrefix(_ resolved: String) -> String {
+        var path = resolved
+        // Strip APFS Data volume firmlink prefix (/System/Volumes/Data/...) so it matches
+        // Foundation URL.resolvingSymlinksInPath() and canonical hard-block tables.
+        if path == "/System/Volumes/Data" {
+            path = "/"
+        } else if path.hasPrefix("/System/Volumes/Data/") {
+            let stripped = String(path.dropFirst("/System/Volumes/Data".count))
+            var origSt = stat()
+            var strippedSt = stat()
+            if lstat(path, &origSt) == 0, lstat(stripped, &strippedSt) == 0,
+               origSt.st_dev == strippedSt.st_dev, origSt.st_ino == strippedSt.st_ino {
+                path = stripped
             } else {
-                accumulated = (accumulated as NSString).appendingPathComponent(part)
-            }
-            if let dest = try? fm.destinationOfSymbolicLink(atPath: accumulated) {
-                if dest.hasPrefix("/") {
-                    accumulated = standardizeOnly(dest)
-                } else {
-                    let parent = (accumulated as NSString).deletingLastPathComponent
-                    accumulated = standardizeOnly((parent as NSString).appendingPathComponent(dest))
+                // Non-existing or EPERM leaf under a known macOS APFS firmlinked root:
+                // verify the top-level directory itself is firmlinked to /System/Volumes/Data/<top>.
+                let firstComp = stripped.split(separator: "/").first.map(String.init) ?? ""
+                if !firstComp.isEmpty {
+                    let topData = "/System/Volumes/Data/" + firstComp
+                    let topRoot = "/" + firstComp
+                    var dSt = stat()
+                    var rSt = stat()
+                    if lstat(topData, &dSt) == 0, lstat(topRoot, &rSt) == 0,
+                       dSt.st_dev == rSt.st_dev, dSt.st_ino == rSt.st_ino {
+                        path = stripped
+                    }
                 }
             }
         }
-        return URL(fileURLWithPath: accumulated).standardizedFileURL.path
+        // Match Foundation URL.resolvingSymlinksInPath() on macOS: strip /private for /tmp, /etc, and /var/folders
+        // (keep /private/var/tmp and /private/var/log).
+        if path == "/private/tmp" { return "/tmp" }
+        if path.hasPrefix("/private/tmp/") {
+            return "/tmp" + path.dropFirst("/private/tmp".count)
+        }
+        if path == "/private/etc" { return "/etc" }
+        if path.hasPrefix("/private/etc/") {
+            return "/etc" + path.dropFirst("/private/etc".count)
+        }
+        if path == "/private/var/folders" { return "/var/folders" }
+        if path.hasPrefix("/private/var/folders/") {
+            return "/var/folders" + path.dropFirst("/private/var/folders".count)
+        }
+        if path == "/private/var/db" { return "/var/db" }
+        if path.hasPrefix("/private/var/db/") {
+            return "/var/db" + path.dropFirst("/private/var/db".count)
+        }
+        return path
+    }
+
+    @inline(__always)
+    private static func posixRealpathCanonical(_ path: String) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        return path.withCString { cPath in
+            guard Darwin.realpath(cPath, &buffer) != nil else { return nil }
+            return canonicalizePrivatePrefix(String(cString: buffer))
+        }
+    }
+
+    @inline(__always)
+    private static func posixReadlink(_ path: String) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let len = path.withCString { cPath in
+            Darwin.readlink(cPath, &buffer, buffer.count - 1)
+        }
+        guard len > 0 else { return nil }
+        buffer[len] = 0
+        return String(cString: buffer)
+    }
+
+    /// Resolves deepest realpath-able ancestor + tail components of `standardized`.
+    private static func splitDeepestResolvedAncestor(
+        _ standardized: String,
+        lookupCache: (String) -> String? = { _ in nil },
+        storeCache: (String, String) -> Void = { _, _ in }
+    ) -> (base: String, remaining: [String]) {
+        var cursor = standardized
+        var tailReversed: [String] = []
+        var base: String?
+        while cursor.count > 1 {
+            guard let slash = cursor.lastIndex(of: "/") else { break }
+            let comp = cursor[cursor.index(after: slash)..<cursor.endIndex]
+            if !comp.isEmpty {
+                tailReversed.append(String(comp))
+            }
+            let parent = slash == cursor.startIndex ? "/" : String(cursor[..<slash])
+            if let cached = lookupCache(parent) {
+                base = cached
+                break
+            } else if let resolvedParent = posixRealpathCanonical(parent) {
+                storeCache(parent, resolvedParent)
+                base = resolvedParent
+                break
+            }
+            cursor = parent
+        }
+        return (base ?? "/", tailReversed.reversed())
+    }
+
+    /// Multi-hop component-wise symlink resolver for dangling / TCC-EPERM targets (up to 32 hops).
+    private static func resolveMultiHopFallback(
+        _ standardized: String,
+        lookupCache: (String) -> String? = { _ in nil },
+        storeCache: (String, String) -> Void = { _, _ in }
+    ) -> String {
+        var (accumulated, remaining) = splitDeepestResolvedAncestor(
+            standardized,
+            lookupCache: lookupCache,
+            storeCache: storeCache
+        )
+        var symlinkHops = 0
+        var idx = 0
+        while idx < remaining.count {
+            let part = remaining[idx]
+            idx += 1
+            if part.isEmpty || part == "." { continue }
+            if part == ".." {
+                if accumulated != "/" {
+                    if let slash = accumulated.lastIndex(of: "/") {
+                        accumulated = slash == accumulated.startIndex ? "/" : String(accumulated[..<slash])
+                    } else {
+                        accumulated = "/"
+                    }
+                }
+                continue
+            }
+            let next = accumulated == "/" ? "/\(part)" : "\(accumulated)/\(part)"
+            if symlinkHops < 32, let dest = posixReadlink(next) {
+                symlinkHops += 1
+                let joined: String
+                if dest.hasPrefix("/") {
+                    joined = standardizeOnly(dest)
+                } else {
+                    joined = standardizeOnly(accumulated == "/" ? "/\(dest)" : "\(accumulated)/\(dest)")
+                }
+                let rest = Array(remaining[idx...])
+                if let resolvedTarget = posixRealpathCanonical(joined) {
+                    accumulated = resolvedTarget
+                    remaining = rest
+                    idx = 0
+                } else {
+                    let split = splitDeepestResolvedAncestor(
+                        canonicalizePrivatePrefix(joined),
+                        lookupCache: lookupCache,
+                        storeCache: storeCache
+                    )
+                    accumulated = split.base
+                    remaining = split.remaining + rest
+                    idx = 0
+                }
+            } else {
+                accumulated = next
+            }
+        }
+        let canonical = canonicalizePrivatePrefix(accumulated)
+        return canonical.isEmpty ? "/" : standardizeOnly(canonical)
+    }
+
+    private static func normalizeFallback(_ standardized: String) -> String {
+        resolveMultiHopFallback(standardized)
+    }
+
+    /// 仅单次判定作用域内的前缀解析缓存（严禁跨调用缓存，确保实时拦截 symlink 切换）
+    private struct CallScope {
+        let home: String
+        let stdHome: String
+        let resolvedHome: String
+        let stdPath: String
+        let resolvedPath: String
+        let stdLower: String
+        let resolvedLower: String
+        var prefixCache: [String: String]
+
+        init(path: String, home: String) {
+            self.home = home
+            let sh = PathGate.standardizeOnly(home)
+            self.stdHome = sh
+            let rh = PathGate.normalize(sh)
+            self.resolvedHome = rh
+            let sp = PathGate.standardizeOnly(path)
+            self.stdPath = sp
+            let rp = PathGate.normalize(sp)
+            self.resolvedPath = rp
+            self.stdLower = sp.lowercased()
+            self.resolvedLower = rp.lowercased()
+            self.prefixCache = [sh: rh]
+        }
+
+        mutating func resolvePrefix(_ rawPrefix: String) -> (std: String, resolved: String) {
+            let trimmed = rawPrefix.count > 1 && rawPrefix.hasSuffix("/") ? String(rawPrefix.dropLast()) : rawPrefix
+            let p = PathGate.standardizeOnly(trimmed)
+            if let cached = prefixCache[p] {
+                return (p, cached)
+            }
+            if let real = PathGate.posixRealpathCanonical(p) {
+                prefixCache[p] = real
+                return (p, real)
+            }
+            // 不存在或受限前缀：使用多跳解析并复用单次调用内祖先缓存
+            var localCache = prefixCache
+            let final = PathGate.resolveMultiHopFallback(
+                p,
+                lookupCache: { localCache[$0] },
+                storeCache: { localCache[$0] = $1 }
+            )
+            prefixCache = localCache
+            prefixCache[p] = final
+            return (p, final)
+        }
     }
 
     // MARK: - Shared hard blocks (sensitive user / system)
@@ -123,7 +314,53 @@ public enum PathGate {
 
     /// 不解析符号链接，仅 standardize（用于 hard-block 原始路径）
     public static func standardizeOnly(_ path: String) -> String {
-        URL(fileURLWithPath: path).standardizedFileURL.path
+        if path == "/" { return "/" }
+        let utf8 = path.utf8
+        if utf8.first == 0x2F, utf8.last != 0x2F, !path.hasPrefix("/private/") {
+            var clean = true
+            var prevSlash = false
+            var i = utf8.startIndex
+            while i < utf8.endIndex {
+                let b = utf8[i]
+                if b == 0x2F {
+                    if prevSlash { clean = false; break }
+                    prevSlash = true
+                } else {
+                    if prevSlash && b == 0x2E {
+                        let next = utf8.index(after: i)
+                        if next == utf8.endIndex || utf8[next] == 0x2F {
+                            clean = false; break
+                        }
+                        if utf8[next] == 0x2E {
+                            let next2 = utf8.index(after: next)
+                            if next2 == utf8.endIndex || utf8[next2] == 0x2F {
+                                clean = false; break
+                            }
+                        }
+                    }
+                    prevSlash = false
+                }
+                i = utf8.index(after: i)
+            }
+            if clean { return path }
+        }
+        return URL(fileURLWithPath: path).standardizedFileURL.path
+    }
+
+    @inline(__always)
+    static func hasComponentPrefix(_ path: String, prefix: String) -> Bool {
+        if path == prefix { return true }
+        if prefix == "/" { return path.hasPrefix("/") }
+        let pUTF8 = path.utf8
+        let preUTF8 = prefix.utf8
+        if pUTF8.count > preUTF8.count, pUTF8.starts(with: preUTF8) {
+            return pUTF8[pUTF8.index(pUTF8.startIndex, offsetBy: preUTF8.count)] == 0x2F
+        }
+        // Fallback for Unicode canonical equivalence (e.g. NFC vs NFD on APFS/HFS+)
+        if !pUTF8.allSatisfy({ $0 < 0x80 }) || !preUTF8.allSatisfy({ $0 < 0x80 }) {
+            return path.hasPrefix(prefix + "/")
+        }
+        return false
     }
 
     /// 组件边界前缀匹配（`/foo` 不匹配 `/foobar`）
@@ -131,9 +368,54 @@ public enum PathGate {
     /// `/usr/local/Homebrew/Library/Caches`；`/usr/bin`、`/usr/sbin` 已在 secret 表中硬拒。
     public static func isUnderComponentPrefixes(_ path: String, _ prefixes: [String]) -> Bool {
         let lower = path.lowercased()
+        return isLowerUnderComponentPrefixes(lower, prefixes)
+    }
+
+    @inline(__always)
+    private static func isLowerUnderComponentPrefixes(_ lower: String, _ prefixes: [String]) -> Bool {
         for b in prefixes {
             let bl = standardizeOnly(b).lowercased()
-            if lower == bl || lower.hasPrefix(bl + "/") { return true }
+            if hasComponentPrefix(lower, prefix: bl) { return true }
+        }
+        return false
+    }
+
+    private static func isSecretHardBlocked(scope: CallScope) -> Bool {
+        let prefixes = secretHardBlockPrefixes(home: scope.home)
+        if isLowerUnderComponentPrefixes(scope.stdLower, prefixes) { return true }
+        if scope.resolvedLower != scope.stdLower, isLowerUnderComponentPrefixes(scope.resolvedLower, prefixes) { return true }
+        if scope.resolvedHome != scope.stdHome {
+            let rPrefixes = secretHardBlockPrefixes(home: scope.resolvedHome)
+            if isLowerUnderComponentPrefixes(scope.resolvedLower, rPrefixes) { return true }
+        }
+        return false
+    }
+
+    private static func isSensitiveHardBlocked(scope: CallScope) -> Bool {
+        let prefixes = sensitiveHardBlockPrefixes(home: scope.home)
+        if isLowerUnderComponentPrefixes(scope.stdLower, prefixes) { return true }
+        if scope.resolvedLower != scope.stdLower, isLowerUnderComponentPrefixes(scope.resolvedLower, prefixes) { return true }
+        if scope.resolvedHome != scope.stdHome {
+            let rPrefixes = sensitiveHardBlockPrefixes(home: scope.resolvedHome)
+            if isLowerUnderComponentPrefixes(scope.resolvedLower, rPrefixes) { return true }
+        }
+        return false
+    }
+
+    private static func isSensitiveHardBlockedResolved(
+        _ std: String,
+        _ resolved: String,
+        home: String,
+        resolvedHome: String
+    ) -> Bool {
+        let prefixes = sensitiveHardBlockPrefixes(home: home)
+        let stdL = std.lowercased()
+        if isLowerUnderComponentPrefixes(stdL, prefixes) { return true }
+        let resL = resolved.lowercased()
+        if resL != stdL, isLowerUnderComponentPrefixes(resL, prefixes) { return true }
+        if resolvedHome != standardizeOnly(home) {
+            let rPrefixes = sensitiveHardBlockPrefixes(home: resolvedHome)
+            if isLowerUnderComponentPrefixes(resL, rPrefixes) { return true }
         }
         return false
     }
@@ -143,30 +425,30 @@ public enum PathGate {
     /// Can this path appear in junk scan results?
     public static func isPathAllowedForScan(_ path: String, home homePath: String? = nil) -> Bool {
         let h = homePath ?? home
-        let resolved = normalize(path)
+        var scope = CallScope(path: path, home: h)
 
         // 密钥/敏感：解析前后任一命中 → 永不进扫描（含 symlink 绕过）
-        if isSensitiveHardBlocked(path, home: h) { return false }
-        if isBrowserCredentialPath(resolved) { return false }
+        if isSensitiveHardBlocked(scope: scope) { return false }
+        if isBrowserCredentialLeaf(scope.resolvedPath) { return false }
 
         // Docker / AI / browser carve-outs（仅在 hard-block 之后；allow 根不得落入密钥）
-        if underAllowedPrefix(path, dockerAllowPrefixes(home: h), home: h) { return true }
-        if underAllowedPrefix(path, aiAllowPrefixes(home: h), home: h) { return true }
-        if underAllowedPrefix(path, BrowserCleanupCatalog.allowedPathPrefixes(home: h), home: h) {
+        if underAllowedPrefix(scope: &scope, prefixes: dockerAllowPrefixes(home: h), alreadyCheckedSensitive: true) { return true }
+        if underAllowedPrefix(scope: &scope, prefixes: aiAllowPrefixes(home: h), alreadyCheckedSensitive: true) { return true }
+        if underAllowedPrefix(scope: &scope, prefixes: BrowserCleanupCatalog.allowedPathPrefixes(home: h), alreadyCheckedSensitive: true) {
             return true
         }
 
         // Hard blocks including Containers / Group Containers / Applications
-        let scanHard = sensitiveHardBlockPrefixes(home: h) + [
+        let scanExtraHard = [
             h + "/Library/Containers",
             h + "/Library/Group Containers",
             h + "/Library/Application Scripts",
             "/Applications"
         ]
-        if isUnderComponentPrefixes(resolved, scanHard) { return false }
-        if isUnderComponentPrefixes(standardizeOnly(path), scanHard) { return false }
+        if isLowerUnderComponentPrefixes(scope.resolvedLower, scanExtraHard) { return false }
+        if isLowerUnderComponentPrefixes(scope.stdLower, scanExtraHard) { return false }
 
-        return underAllowedPrefix(path, junkAllowPrefixes(home: h), home: h)
+        return underAllowedPrefix(scope: &scope, prefixes: junkAllowPrefixes(home: h), alreadyCheckedSensitive: true)
     }
 
     // MARK: - Trash gate
@@ -175,83 +457,88 @@ public enum PathGate {
     /// - Parameter home: 可注入测试 home，避免改真实用户目录
     public static func isSafeToTrash(_ path: String, home homePath: String? = nil) -> Bool {
         let h = homePath ?? home
-        let resolved = normalize(path)
-        let lower = resolved.lowercased()
+        var scope = CallScope(path: path, home: h)
+        let resolved = scope.resolvedPath
+        let stdPath = scope.stdPath
+        let lower = scope.resolvedLower
+        let stdLower = scope.stdLower
 
-        if ProtectedMediaRoots.contains(resolved) { return false }
-        if ProtectedMediaRoots.contains(standardizeOnly(path)) { return false }
+        if ProtectedMediaRoots.containsNormalized(resolved) { return false }
+        if stdPath != resolved, ProtectedMediaRoots.containsNormalized(stdPath) { return false }
 
         // Exact never-delete roots (folder roots themselves)
+        let hLower = scope.stdHome.lowercased()
         let never = [
-            "/", "/system", "/users", h,
-            h + "/library",
-            h + "/documents",
-            h + "/desktop",
-            h + "/downloads",
-            h + "/pictures",
-            h + "/movies",
-            h + "/music",
+            "/", "/system", "/users", hLower,
+            hLower + "/library",
+            hLower + "/documents",
+            hLower + "/desktop",
+            hLower + "/downloads",
+            hLower + "/pictures",
+            hLower + "/movies",
+            hLower + "/music",
             "/library",
             "/applications"
         ]
         for n in never {
-            if lower == n.lowercased() { return false }
-            if standardizeOnly(path).lowercased() == n.lowercased() { return false }
+            if lower == n || stdLower == n { return false }
         }
 
         // 密钥硬闸优先于任何 allow（M03-1）— 不含 Downloads 等个人根（大文件闸需要）
-        if isSecretHardBlocked(path, home: h) { return false }
-        if isBrowserCredentialPath(resolved) || isBrowserCredentialPath(path) { return false }
-
-        // Docker / AI / CLI / browser carve-outs：allow 命中后仍不得绕过 sensitive hard-block
-        // （allow 根或中途 symlink → Documents/Preferences/密钥 等）
-        if underAllowedPrefix(path, dockerAllowPrefixes(home: h), home: h) {
-            return !isSensitiveHardBlocked(path, home: h)
-        }
-        if underAllowedPrefix(path, aiAllowPrefixes(home: h), home: h) {
-            return !isSensitiveHardBlocked(path, home: h)
-        }
-        if underAllowedPrefix(path, cliDataAllowPrefixes(home: h), home: h) {
-            return !isSensitiveHardBlocked(path, home: h)
-        }
-        if underAllowedPrefix(path, BrowserCleanupCatalog.allowedPathPrefixes(home: h), home: h) {
-            return !isSensitiveHardBlocked(path, home: h)
-        }
+        if isSecretHardBlocked(scope: scope) { return false }
+        if isBrowserCredentialLeaf(resolved) || isBrowserCredentialLeaf(stdPath) { return false }
 
         // macOS Aerials: only the dedicated policy may open this otherwise
         // inventory-only root, and it re-reads the active wallpaper state.
-        if WallpaperCleanupPolicy.isManagedResourcePath(path, home: h) {
+        if WallpaperCleanupPolicy.isManagedResourcePath(stdPath, home: h) {
             return WallpaperCleanupPolicy.isSafeToTrash(path, home: h)
         }
 
-        // Dedicated installer category: exact DMG/PKG/MPKG items under user-facing
-        // roots are trashable even below the large-file threshold. This narrow gate
-        // does not make the parent roots generally deletable.
-        if isSafeInstallerPackageTrashPath(path, home: h) { return true }
+        let sensitiveBlocked = isSensitiveHardBlocked(scope: scope)
 
-        // C09 large-file（个人目录大文件例外；内部仍拒密钥与 inventory-only）
-        if isAllowedLargeFileTrashPath(path, home: h) { return true }
-
-        // User LaunchAgents: single plist only
-        let laRoot = standardizeOnly(h + "/Library/LaunchAgents")
-        let stdPath = standardizeOnly(path)
-        if (resolved.hasPrefix(laRoot + "/") || stdPath.hasPrefix(laRoot + "/")),
-           (resolved.hasSuffix(".plist") || stdPath.hasSuffix(".plist")) {
-            return !isSecretHardBlocked(path, home: h)
+        // 高频通用 junk allow 优先判定（95%+ 扫描项命中此路径，避开 5 万文件大文件遍历与无关前缀）
+        if !sensitiveBlocked {
+            if underAllowedPrefix(scope: &scope, prefixes: trashAllowPrefixes(home: h), alreadyCheckedSensitive: true) {
+                return true
+            }
+            if underAllowedPrefix(scope: &scope, prefixes: dockerAllowPrefixes(home: h), alreadyCheckedSensitive: true) {
+                return true
+            }
+            if underAllowedPrefix(scope: &scope, prefixes: aiAllowPrefixes(home: h), alreadyCheckedSensitive: true) {
+                return true
+            }
+            if underAllowedPrefix(scope: &scope, prefixes: cliDataAllowPrefixes(home: h), alreadyCheckedSensitive: true) {
+                return true
+            }
+            if underAllowedPrefix(scope: &scope, prefixes: BrowserCleanupCatalog.allowedPathPrefixes(home: h), alreadyCheckedSensitive: true) {
+                return true
+            }
         }
 
-        for shimRoot in [standardizeOnly(h + "/.local/bin"), standardizeOnly(h + "/bin")] {
-            for candidate in [resolved, stdPath] where candidate.hasPrefix(shimRoot + "/") {
-                let rest = String(candidate.dropFirst(shimRoot.count + 1))
+        // User LaunchAgents: single plist only
+        let laRoot = scope.stdHome + "/Library/LaunchAgents"
+        if (hasComponentPrefix(resolved, prefix: laRoot) || hasComponentPrefix(stdPath, prefix: laRoot)),
+           (resolved.hasSuffix(".plist") || stdPath.hasSuffix(".plist")) {
+            return true // secret hard block already passed above
+        }
+
+        for shimRoot in [scope.stdHome + "/.local/bin", scope.stdHome + "/bin"] {
+            for candidate in [resolved, stdPath] where hasComponentPrefix(candidate, prefix: shimRoot) && candidate.count > shimRoot.count {
+                let rest = candidate.dropFirst(shimRoot.count + 1)
                 if !rest.isEmpty, !rest.contains("/") {
-                    return !isSecretHardBlocked(path, home: h)
+                    return true // secret hard block already passed above
                 }
             }
         }
 
-        // 通用 junk allow：同样不得绕过 sensitive hard-block（Caches→Documents symlink）
-        return underAllowedPrefix(path, trashAllowPrefixes(home: h), home: h)
-            && !isSensitiveHardBlocked(path, home: h)
+        // Dedicated installer category: exact DMG/PKG/MPKG items under user-facing roots.
+        if InstallerPackageScanner.isInstallerPackagePath(resolved),
+           isSafeInstallerPackageTrashPathFast(scope: scope) {
+            return true
+        }
+
+        // C09 large-file（个人目录大文件例外；内部仍拒密钥与 inventory-only）
+        return isAllowedLargeFileTrashPathFast(scope: scope)
     }
 
     /// A container is not generic junk. Only the orphan workflow may grant an
@@ -289,26 +576,35 @@ public enum PathGate {
         home homePath: String? = nil,
         sharedRoot: String? = "/Users/Shared"
     ) -> Bool {
-        let h = homePath ?? home
         let std = standardizeOnly(path)
-        let resolved = normalize(path)
+        guard InstallerPackageScanner.isInstallerPackagePath(std) else { return false }
+        let h = homePath ?? home
+        let scope = CallScope(path: path, home: h)
+        return isSafeInstallerPackageTrashPathFast(scope: scope, sharedRoot: sharedRoot)
+    }
+
+    private static func isSafeInstallerPackageTrashPathFast(
+        scope: CallScope,
+        sharedRoot: String? = "/Users/Shared"
+    ) -> Bool {
+        let std = scope.stdPath
+        let resolved = scope.resolvedPath
         guard std == resolved else { return false }
         guard InstallerPackageScanner.isInstallerPackagePath(resolved) else { return false }
-        guard !isSecretHardBlocked(path, home: h) else { return false }
-        guard !ProtectedMediaRoots.contains(resolved) else { return false }
-        guard fm.fileExists(atPath: resolved) else { return false }
-        if (try? URL(fileURLWithPath: std).resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
-            return false
-        }
+        guard !isSecretHardBlocked(scope: scope) else { return false }
+        guard !ProtectedMediaRoots.containsNormalized(resolved) else { return false }
+        var st = stat()
+        guard lstat(resolved, &st) == 0 else { return false }
+        if (st.st_mode & mode_t(S_IFMT)) == mode_t(S_IFLNK) { return false }
 
         var roots = [
-            standardizeOnly(h + "/Downloads"),
-            standardizeOnly(h + "/Desktop"),
-            standardizeOnly(h + "/Documents")
+            scope.stdHome + "/Downloads",
+            scope.stdHome + "/Desktop",
+            scope.stdHome + "/Documents"
         ]
         if let sharedRoot { roots.append(standardizeOnly(sharedRoot)) }
         return roots.contains { root in
-            resolved.hasPrefix(root + "/")
+            hasComponentPrefix(resolved, prefix: root) && resolved.count > root.count
         }
     }
 
@@ -320,22 +616,21 @@ public enum PathGate {
     /// - Never secrets (even if huge under a personal path via symlink)
     public static func isAllowedLargeFileTrashPath(_ path: String, home homePath: String? = nil) -> Bool {
         let h = homePath ?? home
-        let resolved = normalize(path)
-        let std = standardizeOnly(path)
-        if ProtectedMediaRoots.contains(resolved) || ProtectedMediaRoots.contains(std) { return false }
-        if isSecretHardBlocked(path, home: h) { return false }
-        // Inventory-only trees stay non-deletable via cleanup (even if huge)
-        if AppDataLocations.isUnderAllowedRoot(resolved) || AppDataLocations.isUnderAllowedRoot(std) {
+        let scope = CallScope(path: path, home: h)
+        if ProtectedMediaRoots.containsNormalized(scope.resolvedPath)
+            || (scope.stdPath != scope.resolvedPath && ProtectedMediaRoots.containsNormalized(scope.stdPath)) {
             return false
         }
-        // Containers: not via large-file gate
-        let containers = standardizeOnly(h + "/Library/Containers")
-        let groupC = standardizeOnly(h + "/Library/Group Containers")
-        for candidate in [resolved, std] {
-            if candidate == containers || candidate.hasPrefix(containers + "/") { return false }
-            if candidate == groupC || candidate.hasPrefix(groupC + "/") { return false }
-        }
+        if isSecretHardBlocked(scope: scope) { return false }
+        return isAllowedLargeFileTrashPathFast(scope: scope)
+    }
 
+    private static func isAllowedLargeFileTrashPathFast(scope: CallScope) -> Bool {
+        let resolved = scope.resolvedPath
+        let std = scope.stdPath
+        let h = scope.stdHome
+
+        // 先做纯字符串前置过滤：不在 personal 或 Application Support 直接子项内的路径直接返回 false（零额外 I/O）
         let personal = [
             h + "/Downloads",
             h + "/Desktop",
@@ -345,71 +640,191 @@ public enum PathGate {
             h + "/Music",
             h + "/.cache",
             h + "/.local/share",
-        ].map { standardizeOnly($0) }
+        ]
+        let asRoot = h + "/Library/Application Support"
 
+        var candidatePathForSize: String?
         for parent in personal {
             if resolved == parent || std == parent { return false }
-            // Prefer resolved location for size; accept either component-boundary under personal
-            if resolved.hasPrefix(parent + "/") {
-                return byteSize(at: resolved).map { $0 >= LargeFileScanner.minBytes } ?? false
+            if hasComponentPrefix(resolved, prefix: parent) {
+                candidatePathForSize = resolved
+                break
             }
-            if std.hasPrefix(parent + "/") {
-                // 若 std 在个人目录下但 resolved 已跳出（symlink），上面 secret 应已拦；仍按 resolved 量
-                return byteSize(at: fm.fileExists(atPath: resolved) ? resolved : std)
-                    .map { $0 >= LargeFileScanner.minBytes } ?? false
+            if hasComponentPrefix(std, prefix: parent) {
+                var st = stat()
+                candidatePathForSize = lstat(resolved, &st) == 0 ? resolved : std
+                break
+            }
+        }
+        if candidatePathForSize == nil {
+            if resolved == asRoot || std == asRoot { return false }
+            if hasComponentPrefix(resolved, prefix: asRoot) {
+                let rest = resolved.dropFirst(asRoot.count + 1)
+                guard !rest.isEmpty, !rest.contains("/") else { return false }
+                candidatePathForSize = resolved
+            } else if hasComponentPrefix(std, prefix: asRoot) {
+                let rest = std.dropFirst(asRoot.count + 1)
+                guard !rest.isEmpty, !rest.contains("/") else { return false }
+                candidatePathForSize = std
+            } else {
+                return false
             }
         }
 
-        // Application Support: only top-level large folders/files (du -d1 style), not deep nests
-        let asRoot = standardizeOnly(h + "/Library/Application Support")
-        if resolved == asRoot || std == asRoot { return false }
-        if resolved.hasPrefix(asRoot + "/") {
-            let rest = String(resolved.dropFirst(asRoot.count + 1))
-            guard !rest.isEmpty, !rest.contains("/") else { return false }
-            return byteSize(at: resolved).map { $0 >= LargeFileScanner.minBytes } ?? false
+        // Containers: not via large-file gate
+        let containers = h + "/Library/Containers"
+        let groupC = h + "/Library/Group Containers"
+        for candidate in [resolved, std] {
+            if hasComponentPrefix(candidate, prefix: containers) { return false }
+            if hasComponentPrefix(candidate, prefix: groupC) { return false }
         }
-        if std.hasPrefix(asRoot + "/") {
-            let rest = String(std.dropFirst(asRoot.count + 1))
-            guard !rest.isEmpty, !rest.contains("/") else { return false }
-            return byteSize(at: std).map { $0 >= LargeFileScanner.minBytes } ?? false
+
+        // Inventory-only trees stay non-deletable via cleanup (even if huge)
+        if AppDataLocations.isUnderAllowedRootNormalized(resolved)
+            || (std != resolved && AppDataLocations.isUnderAllowedRootNormalized(std)) {
+            return false
         }
-        return false
+
+        guard let target = candidatePathForSize else { return false }
+        return byteSize(at: target).map { $0 >= LargeFileScanner.minBytes } ?? false
     }
 
     private static func byteSize(at path: String) -> UInt64? {
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: path, isDirectory: &isDir) else { return nil }
-        if isDir.boolValue {
-            // Shallow: use enumerator with cap — large dirs from C09 already sized by du; here approximate via contents
-            guard let vals = try? fm.attributesOfItem(atPath: path),
-                  let n = vals[.size] as? NSNumber else {
-                return directoryByteSizeCapped(path, cap: LargeFileScanner.minBytes)
-            }
-            // Directory "size" attr is often small; fall back to capped walk
-            if n.uint64Value >= LargeFileScanner.minBytes { return n.uint64Value }
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        if (st.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) {
             return directoryByteSizeCapped(path, cap: LargeFileScanner.minBytes)
         }
-        guard let vals = try? fm.attributesOfItem(atPath: path),
-              let n = vals[.size] as? NSNumber else { return nil }
-        return n.uint64Value
+        return UInt64(max(0, st.st_size))
     }
 
     /// Stop once we know path is ≥ minBytes (enough for allow decision).
+    /// 使用 getattrlistbulk 快速累加逻辑字节（带边界校验与非 APFS readdir 回退），达到阈值立即早停。
     private static func directoryByteSizeCapped(_ path: String, cap: UInt64) -> UInt64? {
-        let url = URL(fileURLWithPath: path)
-        guard let en = fm.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey], options: [.skipsHiddenFiles]) else {
-            return 0
-        }
+        let bufferSize = 64 * 1024
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 8)
+        defer { buffer.deallocate() }
+
+        var attrList = attrlist()
+        attrList.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        attrList.commonattr =
+            attrgroup_t(bitPattern: Int32(bitPattern: ATTR_CMN_RETURNED_ATTRS)) |
+            attrgroup_t(ATTR_CMN_ERROR) |
+            attrgroup_t(ATTR_CMN_NAME) |
+            attrgroup_t(ATTR_CMN_OBJTYPE)
+        attrList.fileattr = attrgroup_t(ATTR_FILE_TOTALSIZE)
+
+        var stack = [path]
         var total: UInt64 = 0
         var steps = 0
-        while let item = en.nextObject() as? URL {
-            steps += 1
-            if steps > 50_000 { break }
-            guard let vals = try? item.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                  vals.isRegularFile == true,
-                  let sz = vals.fileSize else { continue }
-            total += UInt64(sz)
-            if total >= cap { return total }
+
+        while let dirPath = stack.popLast() {
+            if steps > 50_000 || total >= cap { break }
+            let fd = open(dirPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { continue }
+            defer { close(fd) }
+
+            var useFallback = false
+            while steps <= 50_000 && total < cap {
+                errno = 0
+                let count = getattrlistbulk(fd, &attrList, buffer, bufferSize, UInt64(FSOPT_NOFOLLOW))
+                if count == 0 { break }
+                if count < 0 {
+                    if errno == ENOTSUP || errno == EINVAL {
+                        useFallback = true
+                    }
+                    break
+                }
+                var off = 0
+                for _ in 0..<count {
+                    steps += 1
+                    if steps > 50_000 || total >= cap { break }
+                    guard off + 24 <= bufferSize else { break }
+                    let entryPtr = buffer.advanced(by: off)
+                    let length = Int(entryPtr.load(as: UInt32.self))
+                    guard length >= 24, off + length <= bufferSize else { break }
+                    var cur = 4
+                    let ret = entryPtr.load(fromByteOffset: cur, as: attribute_set_t.self)
+                    cur += MemoryLayout<attribute_set_t>.size
+
+                    var entryErr: UInt32 = 0
+                    if ret.commonattr & attrgroup_t(ATTR_CMN_ERROR) != 0, cur + 4 <= length {
+                        entryErr = entryPtr.load(fromByteOffset: cur, as: UInt32.self)
+                        cur += 4
+                    }
+
+                    var nameOffset = -1
+                    if ret.commonattr & attrgroup_t(ATTR_CMN_NAME) != 0,
+                       cur + MemoryLayout<attrreference_t>.size <= length {
+                        let ref = entryPtr.load(fromByteOffset: cur, as: attrreference_t.self)
+                        let candidate = cur + Int(ref.attr_dataoffset)
+                        if candidate >= 0 && candidate < length {
+                            nameOffset = candidate
+                        }
+                        cur += MemoryLayout<attrreference_t>.size
+                    }
+                    if entryErr != 0 {
+                        off += length
+                        continue
+                    }
+
+                    var objType: UInt32 = 0
+                    if ret.commonattr & attrgroup_t(ATTR_CMN_OBJTYPE) != 0, cur + 4 <= length {
+                        objType = entryPtr.load(fromByteOffset: cur, as: UInt32.self)
+                        cur += 4
+                    }
+                    var fileSize: Int64 = 0
+                    if ret.fileattr & attrgroup_t(ATTR_FILE_TOTALSIZE) != 0, cur + 8 <= length {
+                        fileSize = entryPtr.loadUnaligned(fromByteOffset: cur, as: Int64.self)
+                    }
+
+                    // 跳过隐藏文件/目录（与原 .skipsHiddenFiles 语义一致）
+                    if nameOffset >= 0 {
+                        let cName = entryPtr.advanced(by: nameOffset).assumingMemoryBound(to: CChar.self)
+                        if cName[0] == 0x2E {
+                            off += length
+                            continue
+                        }
+                        if objType == VDIR.rawValue {
+                            let child = dirPath == "/" ? "/\(String(cString: cName))" : "\(dirPath)/\(String(cString: cName))"
+                            stack.append(child)
+                        } else if objType == VREG.rawValue, fileSize > 0 {
+                            total &+= UInt64(fileSize)
+                            if total >= cap { return total }
+                        }
+                    }
+                    off += length
+                }
+            }
+
+            if useFallback {
+                let dupFD = fcntl(fd, F_DUPFD_CLOEXEC, 0)
+                if dupFD >= 0, let dir = fdopendir(dupFD) {
+                    defer { closedir(dir) }
+                    let dirFD = dirfd(dir)
+                    lseek(dirFD, 0, SEEK_SET)
+                    while steps <= 50_000 && total < cap, let ent = readdir(dir) {
+                        steps += 1
+                        let namlen = Int(ent.pointee.d_namlen)
+                        let name = withUnsafePointer(to: &ent.pointee.d_name) {
+                            $0.withMemoryRebound(to: CChar.self, capacity: namlen + 1) { String(cString: $0) }
+                        }
+                        if name.hasPrefix(".") { continue }
+                        var st = stat()
+                        guard fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+                        let mode = st.st_mode & mode_t(S_IFMT)
+                        if mode == mode_t(S_IFDIR) {
+                            let child = dirPath == "/" ? "/\(name)" : "\(dirPath)/\(name)"
+                            stack.append(child)
+                        } else if mode == mode_t(S_IFREG), st.st_size > 0 {
+                            total &+= UInt64(st.st_size)
+                            if total >= cap { return total }
+                        }
+                    }
+                } else if dupFD >= 0 {
+                    close(dupFD)
+                }
+            }
         }
         return total
     }
@@ -742,45 +1157,53 @@ public enum PathGate {
 
     /// 浏览器密码/登录库：不得仅靠 risk.skip，PathGate 硬拒（审查 F03-3）
     public static func isBrowserCredentialPath(_ path: String) -> Bool {
-        let name = (normalize(path) as NSString).lastPathComponent.lowercased()
-        let blocked = [
-            "login data", "login data-journal",
-            "web data", "web data-journal",
-            "logins.json", "key4.db", "key3.db", "logins-backup.json",
-            "cookies", "cookies-journal",
-            "account.values", // Safari-ish
-        ]
-        if blocked.contains(name) { return true }
-        // Chrome/Edge: "Login Data", "Login Data For Account"
-        if name.hasPrefix("login data") { return true }
-        if name.hasPrefix("web data") { return true }
+        isBrowserCredentialLeaf(normalize(path))
+    }
+
+    private static let blockedBrowserCredentialNames: Set<String> = [
+        "login data", "login data-journal",
+        "web data", "web data-journal",
+        "logins.json", "key4.db", "key3.db", "logins-backup.json",
+        "cookies", "cookies-journal",
+        "account.values",
+    ]
+
+    @inline(__always)
+    private static func isBrowserCredentialLeaf(_ path: String) -> Bool {
+        let trimmed = path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+        let leaf: Substring
+        if let idx = trimmed.lastIndex(of: "/") {
+            leaf = trimmed[trimmed.index(after: idx)...]
+        } else {
+            leaf = trimmed[...]
+        }
+        let name = leaf.lowercased()
+        if blockedBrowserCredentialNames.contains(name) { return true }
+        if name.hasPrefix("login data") || name.hasPrefix("web data") { return true }
         return false
     }
 
     /// Allow 前缀：组件边界；allow 根/中途 symlink 落入敏感区则拒绝；解析后必须仍在 allow 根内（fail-closed）。
     /// M03-1：不得 early-true 绕过密钥/个人数据硬闸。
-    private static func underAllowedPrefix(_ path: String, _ prefixes: [String], home homePath: String) -> Bool {
-        let std = standardizeOnly(path)
-        let resolved = normalize(path)
-        // 解析前后任一命中敏感/密钥：绝不因 allow 放行
-        if isSensitiveHardBlocked(path, home: homePath) { return false }
+    private static func underAllowedPrefix(
+        scope: inout CallScope,
+        prefixes: [String],
+        alreadyCheckedSensitive: Bool
+    ) -> Bool {
+        if !alreadyCheckedSensitive, isSensitiveHardBlocked(scope: scope) { return false }
+        let std = scope.stdPath
+        let resolved = scope.resolvedPath
 
         for prefix in prefixes {
-            let raw = prefix.hasSuffix("/") ? String(prefix.dropLast()) : prefix
-            let p = standardizeOnly(raw)
-            let allowResolved = normalize(p)
+            let (p, allowResolved) = scope.resolvePrefix(prefix)
 
-            let matchesStd = std == p || std.hasPrefix(p + "/")
-            let underAllowResolved =
-                resolved == allowResolved || resolved.hasPrefix(allowResolved + "/")
+            let matchesStd = hasComponentPrefix(std, prefix: p)
+            let underAllowResolved = hasComponentPrefix(resolved, prefix: allowResolved)
 
-            // Only inspect a matching allow root. Previously every candidate checked
-            // every unrelated root against the entire hard-block table (with I/O).
-            // Still resolve each root, so safe root aliases remain supported, and
-            // retain both hard gates before any grant. No cross-call safety cache.
             guard matchesStd || (allowResolved != p && underAllowResolved) else { continue }
-            if isSensitiveHardBlocked(p, home: homePath) { continue }
-            if isSensitiveHardBlocked(allowResolved, home: homePath) { continue }
+            if isSensitiveHardBlockedResolved(p, allowResolved, home: scope.home, resolvedHome: scope.resolvedHome) {
+                continue
+            }
 
             if matchesStd {
                 // 写面在 allow 下：解析后必须仍在 allow 根内（拒中途 symlink 逃逸）

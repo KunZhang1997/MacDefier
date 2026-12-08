@@ -90,11 +90,12 @@ final class AppNavigator: ObservableObject {
         return (softwareFocusPath, softwareFocusBundleID, softwareFocusName)
     }
 
-    private static func monitorTab(for finding: DiagnosticFinding?) -> MonitorTab {
+    static func monitorTab(for finding: DiagnosticFinding?) -> MonitorTab {
         guard let finding else { return .dashboard }
         let id = finding.id
+        if id.hasPrefix("runaway-gpu-") || id.hasPrefix("gpu") { return .gpu }
         if id.hasPrefix("ram") || id.hasPrefix("swap") || id.hasPrefix("simulator") || id.hasPrefix("family-ram-") || id.hasPrefix("auto-browser-") { return .ram }
-        if finding.processPID != nil || id.hasPrefix("cpu") || id.hasPrefix("proc-") || id.hasPrefix("windowserver") || id.hasPrefix("family-cpu-") { return .cpu }
+        if finding.processPID != nil || id.hasPrefix("cpu") || id.hasPrefix("proc-") || id.hasPrefix("windowserver") || id.hasPrefix("family-cpu-") || id.hasPrefix("runaway-") { return .cpu }
         if id.hasPrefix("disk") || id == "storage-incomplete" { return .disk }
         if id.contains("network") { return .network }
         return .dashboard
@@ -159,6 +160,7 @@ final class AppNavigator: ObservableObject {
             if MonitoredApplicationExit.request(identity) == .requested {
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 900_000_000)
+                    _ = await MonitorService.shared.refreshAfterProcessAction()
                     _ = await DiagnosticScanService.shared.scan(monitor: MonitorService.shared, useAI: false, force: true)
                 }
             }
@@ -174,6 +176,58 @@ final class AppNavigator: ObservableObject {
             if AutomatedBrowserExit.terminate(identity) == .requested {
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 900_000_000)
+                    _ = await MonitorService.shared.refreshAfterProcessAction()
+                    _ = await DiagnosticScanService.shared.scan(monitor: MonitorService.shared, useAI: false, force: true)
+                }
+            }
+        case .terminateRunawayRenderers:
+            let targets = a.processIdentities ?? a.processIdentity.map { [$0] } ?? []
+            guard !targets.isEmpty else { return }
+            let shown = a.processName ?? a.appName ?? targets[0].ownerName
+            let pidList = targets.map { String($0.pid) }.joined(separator: ", ")
+            let alert = NSAlert()
+            alert.messageText = L10n.t("monitor.runaway.confirm_renderers_title", shown, targets.count)
+            alert.informativeText = L10n.t("monitor.runaway.confirm_renderers_body", pidList)
+            alert.addButton(withTitle: L10n.t("diag.act.quit_runaway_renderers_count", targets.count))
+            alert.addButton(withTitle: L10n.t("common.cancel"))
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            let batch = RunawaySubprocessExit.terminateRenderers(targets)
+            if !batch.requested.isEmpty {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_400_000_000)
+                    _ = await MonitorService.shared.refreshAfterProcessAction()
+                    _ = await DiagnosticScanService.shared.scan(monitor: MonitorService.shared, useAI: false, force: true)
+                }
+            }
+        case .resetGPUProcess:
+            guard let identity = a.processIdentity else { return }
+            let shown = a.processName ?? a.appName ?? identity.ownerName
+            let alert = NSAlert()
+            alert.messageText = L10n.t("monitor.runaway.confirm_gpu_title", shown)
+            alert.informativeText = L10n.t("monitor.runaway.confirm_gpu_body", Int(identity.pid))
+            alert.addButton(withTitle: L10n.t("monitor.runaway.reset_gpu"))
+            alert.addButton(withTitle: L10n.t("common.cancel"))
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            if RunawaySubprocessExit.resetGPUProcess(identity) == .requested {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_400_000_000)
+                    _ = await MonitorService.shared.refreshAfterProcessAction()
+                    _ = await DiagnosticScanService.shared.scan(monitor: MonitorService.shared, useAI: false, force: true)
+                }
+            }
+        case .terminateBackgroundProcess:
+            guard let identity = a.processIdentity else { return }
+            let shown = a.processName ?? a.appName ?? identity.ownerName
+            let alert = NSAlert()
+            alert.messageText = L10n.t("monitor.runaway.confirm_bg_title", shown)
+            alert.informativeText = L10n.t("monitor.runaway.confirm_bg_body", Int(identity.pid))
+            alert.addButton(withTitle: L10n.t("diag.act.terminate_bg_process"))
+            alert.addButton(withTitle: L10n.t("common.cancel"))
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            if RunawaySubprocessExit.terminateBackgroundProcess(identity) == .requested {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_400_000_000)
+                    _ = await MonitorService.shared.refreshAfterProcessAction()
                     _ = await DiagnosticScanService.shared.scan(monitor: MonitorService.shared, useAI: false, force: true)
                 }
             }

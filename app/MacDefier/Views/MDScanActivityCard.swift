@@ -12,28 +12,43 @@ final class MDScanAnimationClock: ObservableObject {
     private var session: Date?
     private var accumulated: TimeInterval = 0
     private var runningSince: Date?
+    private var currentRate: Double = 1.0
     private var activeOwner: ObjectIdentifier?
 
-    func sync(_ journey: ScanJourney, animating: Bool, owner: ObjectIdentifier, now: Date = Date()) {
+    func sync(
+        _ journey: ScanJourney,
+        animating: Bool,
+        rate: Double = 1.0,
+        owner: ObjectIdentifier,
+        now: Date = Date()
+    ) {
         if session != journey.startedAt {
             session = journey.startedAt
             accumulated = 0
             runningSince = nil
+            currentRate = rate
             activeOwner = nil
             stageID = nil
         }
         if let active = journey.activeID, stageID != active { stageID = active }
         if animating {
+            if let since = runningSince, currentRate != rate {
+                // Bake accumulated phase before changing playback speed so transitions stay continuous.
+                accumulated += max(0, now.timeIntervalSince(since)) * currentRate
+                runningSince = now
+            }
+            currentRate = rate
             activeOwner = owner
             if runningSince == nil { runningSince = now }
         } else if journey.status == .stopped || activeOwner == owner {
             freeze(now: now)
+            currentRate = rate
             activeOwner = nil
         }
     }
 
     private func freeze(now: Date = Date()) {
-        if let since = runningSince { accumulated += max(0, now.timeIntervalSince(since)) }
+        if let since = runningSince { accumulated += max(0, now.timeIntervalSince(since)) * currentRate }
         runningSince = nil
     }
 
@@ -45,7 +60,7 @@ final class MDScanAnimationClock: ObservableObject {
     }
 
     func elapsed(at date: Date) -> TimeInterval {
-        accumulated + (runningSince.map { max(0, date.timeIntervalSince($0)) } ?? 0)
+        accumulated + (runningSince.map { max(0, date.timeIntervalSince($0)) * currentRate } ?? 0)
     }
 }
 
@@ -78,11 +93,10 @@ struct MDScanActivityCard: View {
         journey.status == .running || activeOverride
     }
 
-    /// Animate briskly while scanning, and gently on idle/ready hero cards so vector
-    /// artwork is consistently alive across workbenches (paused when stopped or hidden).
+    /// Animate while scanning or hovered; stay at 0 fps when idle so unscanned workbenches burn zero GPU/CPU.
     private var animating: Bool {
         visible && scenePhase == .active && !reduceMotion && journey.status != .stopped
-            && (isScanningActive || !usesCompactLayout || hovered)
+            && (isScanningActive || hovered)
     }
 
     /// Running and paused work stays compact even before the first result.
@@ -151,16 +165,19 @@ struct MDScanActivityCard: View {
         }
     }
 
+    private var playbackRate: Double {
+        isScanningActive ? 1.0 : (hovered ? 0.65 : 0.35)
+    }
+
     private var artwork: some View {
         let interval = isScanningActive ? (1.0 / 30.0) : (1.0 / 24.0)
         return TimelineView(.animation(minimumInterval: interval, paused: !animating)) { context in
-            let rawElapsed = reduceMotion ? 0 : clock.elapsed(at: context.date)
-            let speed = isScanningActive ? 1.0 : (hovered ? 0.65 : 0.35)
+            let phaseElapsed = reduceMotion ? 0 : clock.elapsed(at: context.date)
             MDScanVectorArtwork(
                 kind: kind,
                 journey: journey,
                 stageID: clock.stageID,
-                elapsed: rawElapsed * speed,
+                elapsed: phaseElapsed,
                 isScanning: isScanningActive,
                 reduceMotion: reduceMotion,
                 opaqueSupports: reduceTransparency,
@@ -198,7 +215,7 @@ struct MDScanActivityCard: View {
     }
 
     private func synchronize() {
-        clock.sync(journey, animating: animating, owner: ObjectIdentifier(animationOwner))
+        clock.sync(journey, animating: animating, rate: playbackRate, owner: ObjectIdentifier(animationOwner))
     }
 }
 

@@ -23,6 +23,171 @@ public enum ProcessFamilyKind: String, Codable, Equatable, Sendable {
     case cliOrDaemon
 }
 
+/// Human-friendly subprocess role used when expanding an app family in Monitor UI.
+public enum ProcessSubprocessRole: String, Codable, Equatable, Sendable {
+    case mainApp
+    case gpuHelper
+    case rendererHelper
+    case extensionOrPlugin
+    case languageServer
+    case networkService
+    case mediaService
+    case utilityHelper
+    case automatedBrowser
+    case backgroundWorker
+    case systemService
+}
+
+public enum ProcessSubprocessClassifier {
+    private static let languageServerTokens: [String] = [
+        "language_server",
+        "language-server",
+        "clangd",
+        "sourcekit-lsp",
+        "tsserver",
+        "pyright",
+        "pylance",
+        "rust-analyzer",
+        "gopls",
+        "jdtls",
+        "kotlin-language-server",
+        "lua-language-server",
+        "solargraph",
+        "zls"
+    ]
+
+    public static func classify(
+        executablePath: String,
+        appPath: String?,
+        bundleID: String?,
+        mainExecutablePath: String?,
+        arguments: [String],
+        isRegularUserApp: Bool,
+        isAutomatedBrowser: Bool,
+        uid: uid_t,
+        currentUID: uid_t,
+        pid: Int32,
+        currentPID: Int32
+    ) -> ProcessSubprocessRole {
+        if RunawayProcessClassifier.isSystemOrSelf(
+            executablePath: executablePath,
+            appPath: appPath,
+            bundleID: bundleID,
+            uid: uid,
+            currentUID: currentUID,
+            pid: pid,
+            currentPID: currentPID
+        ) {
+            return .systemService
+        }
+        if isAutomatedBrowser {
+            return .automatedBrowser
+        }
+        if RunawayProcessClassifier.isGPUHelper(
+            executablePath: executablePath,
+            appPath: appPath,
+            bundleID: bundleID,
+            mainExecutablePath: mainExecutablePath,
+            arguments: arguments
+        ) {
+            return .gpuHelper
+        }
+        if RunawayProcessClassifier.isRendererHelper(
+            executablePath: executablePath,
+            appPath: appPath,
+            bundleID: bundleID,
+            mainExecutablePath: mainExecutablePath,
+            arguments: arguments
+        ) {
+            return .rendererHelper
+        }
+
+        let leafLower = URL(fileURLWithPath: executablePath).lastPathComponent.lowercased()
+        if languageServerTokens.contains(where: { leafLower.contains($0) })
+            || arguments.contains(where: {
+                let low = $0.lowercased()
+                return low.contains("typescript-language-server") || low.contains("language_server") || low == "--lsp"
+            }) {
+            return .languageServer
+        }
+
+        if arguments.contains(where: { $0.contains("network.mojom.NetworkService") }) {
+            return .networkService
+        }
+        if arguments.contains(where: { $0.contains("audio.mojom.AudioService") || $0.contains("video_capture.mojom.VideoCaptureService") }) {
+            return .mediaService
+        }
+        if leafLower.contains("plugin")
+            || arguments.contains(where: { $0 == "--type=extensionHost" || $0 == "--extensionHost" || $0.contains("extensionHost") }) {
+            return .extensionOrPlugin
+        }
+        if isRegularUserApp || (mainExecutablePath != nil && !mainExecutablePath!.isEmpty && executablePath == mainExecutablePath) {
+            return .mainApp
+        }
+        if let appPath, !appPath.isEmpty {
+            let contentsPrefix = appPath.hasSuffix("/") ? appPath + "Contents/" : appPath + "/Contents/"
+            if executablePath.hasPrefix(contentsPrefix)
+                && (executablePath.contains("Helper")
+                    || executablePath.contains(".xpc/")
+                    || leafLower.contains("crashpad")
+                    || arguments.contains(where: { $0.hasPrefix("--type=") })) {
+                return .utilityHelper
+            }
+        }
+        return .backgroundWorker
+    }
+}
+
+public struct ProcessFamilyMember: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { identity?.id ?? "member:\(pid):\(startSeconds):\(startMicroseconds)" }
+    public var pid: Int
+    public var name: String
+    public var role: ProcessSubprocessRole
+    public var cpuUsage: Double
+    public var gpuUsage: Double
+    public var cumulativeGPUSeconds: Double
+    public var footprintBytes: Double
+    public var startSeconds: UInt64
+    public var startMicroseconds: UInt64
+    public var isMainProcess: Bool
+    public var identity: MonitoredProcessIdentity?
+    public var directAction: MonitorDirectProcessAction?
+
+    public func elapsedSeconds(at now: Date = Date()) -> TimeInterval {
+        guard startSeconds > 0 else { return 0 }
+        let startEpoch = Double(startSeconds) + Double(startMicroseconds) / 1_000_000.0
+        return max(0, now.timeIntervalSince1970 - startEpoch)
+    }
+
+    public init(
+        pid: Int,
+        name: String,
+        role: ProcessSubprocessRole,
+        cpuUsage: Double = 0,
+        gpuUsage: Double = 0,
+        cumulativeGPUSeconds: Double = 0,
+        footprintBytes: Double = 0,
+        startSeconds: UInt64 = 0,
+        startMicroseconds: UInt64 = 0,
+        isMainProcess: Bool = false,
+        identity: MonitoredProcessIdentity? = nil,
+        directAction: MonitorDirectProcessAction? = nil
+    ) {
+        self.pid = pid
+        self.name = name
+        self.role = role
+        self.cpuUsage = cpuUsage
+        self.gpuUsage = gpuUsage
+        self.cumulativeGPUSeconds = cumulativeGPUSeconds
+        self.footprintBytes = footprintBytes
+        self.startSeconds = startSeconds
+        self.startMicroseconds = startMicroseconds
+        self.isMainProcess = isMainProcess
+        self.identity = identity
+        self.directAction = directAction
+    }
+}
+
 public struct ProcessFamilySummary: Codable, Equatable, Sendable, Identifiable {
     public var id: String
     public var name: String
@@ -37,6 +202,15 @@ public struct ProcessFamilySummary: Codable, Equatable, Sendable, Identifiable {
     public var automationHint: String?
     public var bootedSimulators: [BootedSimulatorDevice]
     public var hasActiveSimulatedOS: Bool
+    /// Earliest process start timestamp (Unix seconds) observed inside this family.
+    public var oldestStartSeconds: UInt64?
+    /// Individual processes belonging to this family (sorted by load/memory, bounded).
+    public var members: [ProcessFamilyMember]
+
+    public func oldestElapsedSeconds(at now: Date = Date()) -> TimeInterval? {
+        guard let start = oldestStartSeconds, start > 0 else { return nil }
+        return max(0, now.timeIntervalSince1970 - Double(start))
+    }
 
     public init(
         id: String,
@@ -51,7 +225,9 @@ public struct ProcessFamilySummary: Codable, Equatable, Sendable, Identifiable {
         bundleID: String? = nil,
         automationHint: String? = nil,
         bootedSimulators: [BootedSimulatorDevice] = [],
-        hasActiveSimulatedOS: Bool = false
+        hasActiveSimulatedOS: Bool = false,
+        oldestStartSeconds: UInt64? = nil,
+        members: [ProcessFamilyMember] = []
     ) {
         self.id = id
         self.name = name
@@ -66,6 +242,8 @@ public struct ProcessFamilySummary: Codable, Equatable, Sendable, Identifiable {
         self.automationHint = automationHint
         self.bootedSimulators = bootedSimulators
         self.hasActiveSimulatedOS = hasActiveSimulatedOS
+        self.oldestStartSeconds = oldestStartSeconds
+        self.members = members
     }
 }
 
@@ -144,15 +322,42 @@ public enum BrowserAutomationClassifier {
         return args
     }
 
+    private static let systemArgMax: Int = {
+        var mib: [Int32] = [CTL_KERN, KERN_ARGMAX]
+        var value: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        if sysctl(&mib, 2, &value, &size, nil, 0) == 0, value > 0 {
+            return min(max(Int(value), 65_536), 1_048_576)
+        }
+        return 1_048_576
+    }()
+
     public static func readProcessArguments(pid: Int32) -> [String]? {
         guard pid > 1 else { return nil }
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        var size: Int = 0
-        let maxArgBytes = 1024 * 1024 // KERN_ARGMAX (1 MiB)
-        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4, size <= maxArgBytes else { return nil }
-        let allocSize = min(size + 1024, maxArgBytes)
-        var buffer = [UInt8](repeating: 0, count: allocSize)
-        var actual = allocSize
+        let maxArgBytes = systemArgMax
+
+        // Fast single-syscall path for 99%+ of processes whose argv+env fits in 64 KiB.
+        // Require `fastActual < fastCap` because XNU can silently truncate and still return 0
+        // when the process argv+env fills or exceeds the buffer.
+        let fastCap = 65_536
+        var fastBuf = [UInt8](repeating: 0, count: fastCap)
+        var fastActual = fastCap
+        let fastRC = fastBuf.withUnsafeMutableBytes { raw in
+            sysctl(&mib, 3, raw.baseAddress, &fastActual, nil, 0)
+        }
+        if fastRC == 0, fastActual > 4, fastActual < fastCap {
+            fastBuf.removeSubrange(fastActual..<fastBuf.count)
+            if let parsed = parseProcArgs2Buffer(fastBuf) {
+                return parsed
+            }
+        } else if fastRC != 0 && errno != ENOMEM {
+            return nil
+        }
+
+        // Full-size fallback using KERN_ARGMAX for processes with large environments (>64 KiB).
+        var buffer = [UInt8](repeating: 0, count: maxArgBytes)
+        var actual = maxArgBytes
         let rc = buffer.withUnsafeMutableBytes { raw in
             sysctl(&mib, 3, raw.baseAddress, &actual, nil, 0)
         }
@@ -293,7 +498,7 @@ public enum SimulatorControl {
     }
 
     private static let cacheLock = NSLock()
-    private static var cachedDevices: (at: Date, devices: [BootedSimulatorDevice])?
+    private static var cachedDevices: (at: Date, signature: Set<ProcessRunKey>?, devices: [BootedSimulatorDevice])?
 
     /// Guard against invoking `/usr/bin/xcrun` on Macs without CoreSimulator/Xcode, which would trigger a system CLT install dialog.
     public static var isSimulatorEnvironmentInstalled: Bool {
@@ -325,13 +530,35 @@ public enum SimulatorControl {
     }
 
     public static func listBootedDevices(useCache: Bool = true) -> [BootedSimulatorDevice] {
+        listBootedDevices(useCache: useCache, simulatorSignature: nil)
+    }
+
+    /// Signature-aware lookup: skips spawning `xcrun simctl` when the live set of booted
+    /// `launchd_sim` / simulated-OS root processes is unchanged (refreshing at most once per 60s).
+    static func listBootedDevices(
+        useCache: Bool = true,
+        simulatorSignature: Set<ProcessRunKey>?
+    ) -> [BootedSimulatorDevice] {
         guard isSimulatorEnvironmentInstalled else { return [] }
         let now = Date()
         if useCache {
             cacheLock.lock()
-            if let cached = cachedDevices, now.timeIntervalSince(cached.at) <= 4.0 {
-                cacheLock.unlock()
-                return cached.devices
+            if let cached = cachedDevices {
+                let age = now.timeIntervalSince(cached.at)
+                if let sig = simulatorSignature, !sig.isEmpty, cached.signature == sig {
+                    // Only honor the long 60s signature TTL when simctl confirmed every booted root;
+                    // if a simulator was mid-boot (empty or fewer devices than launchd_sim roots),
+                    // fall back to the short 4s TTL so it appears promptly once boot completes.
+                    let ttl: TimeInterval = (!cached.devices.isEmpty && cached.devices.count >= sig.count) ? 60.0 : 4.0
+                    if age <= ttl {
+                        cacheLock.unlock()
+                        return cached.devices
+                    }
+                }
+                if simulatorSignature == nil, age <= 4.0 {
+                    cacheLock.unlock()
+                    return cached.devices
+                }
             }
             cacheLock.unlock()
         }
@@ -352,7 +579,7 @@ public enum SimulatorControl {
         }
         let devices = parseSimctlBootedJSON(data)
         cacheLock.lock()
-        cachedDevices = (now, devices)
+        cachedDevices = (now, simulatorSignature, devices)
         cacheLock.unlock()
         return devices
     }
@@ -452,101 +679,75 @@ public enum ProcessFamilyInspector {
         let startSec: UInt64
         let startUsec: UInt64
         let footprint: Double
+        let rawPath: String
         let path: String
         let fallbackName: String
         let appPath: String?
+        let bundleID: String?
+        let ownerName: String
+
+        var runKey: ProcessRunKey {
+            ProcessRunKey(pid: pid, startSeconds: startSec, startMicroseconds: startUsec)
+        }
     }
 
     public static func capture(
         cpuByPID: [Int: Double] = [:],
+        gpuStatsByPID: [Int: (usage: Double, accumulatedSeconds: Double)] = [:],
         querySimulators: Bool = true,
         limit: Int = 16
     ) -> [ProcessFamilySummary] {
         guard limit > 0 else { return [] }
-        let estimated = proc_listallpids(nil, 0)
-        guard estimated > 0 else { return [] }
-        let cappedCount = min(Int(estimated) + 128, 131_072)
-        var pids = [Int32](repeating: 0, count: cappedCount)
-        let actual = pids.withUnsafeMutableBytes { raw -> Int32 in
-            let byteCap = Int32(min(raw.count, Int(Int32.max)))
-            return proc_listallpids(raw.baseAddress, byteCap)
-        }
-        guard actual > 0 else { return [] }
-        let effectiveCount = min(Int(actual), pids.count)
+        guard let table = ProcessTableCache.recentOrCapture(maxAge: 2.0) else { return [] }
 
         var records: [Int32: ProcRecord] = [:]
-        records.reserveCapacity(effectiveCount)
+        records.reserveCapacity(table.entries.count)
 
         var pathBuf = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
-        for i in 0..<effectiveCount {
-            let pid = pids[i]
-            guard pid > 0 else { continue }
-            var bsdBefore = proc_bsdinfo()
-            let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
-            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdBefore, bsdSize) == bsdSize else { continue }
-
-            var usage = rusage_info_current()
-            let rrc = withUnsafeMutablePointer(to: &usage) { ptr in
-                ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
-                    proc_pid_rusage(pid, RUSAGE_INFO_CURRENT, rebound)
-                }
-            }
-            let footprint = rrc == 0 ? Double(usage.ri_phys_footprint) : 0
-
-            var bsdAfter = proc_bsdinfo()
-            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdAfter, bsdSize) == bsdSize,
-                  bsdBefore.pbi_start_tvsec == bsdAfter.pbi_start_tvsec,
-                  bsdBefore.pbi_start_tvusec == bsdAfter.pbi_start_tvusec
-            else {
-                continue
-            }
-
-            let pathLen = pathBuf.withUnsafeMutableBytes { raw in
-                proc_pidpath(pid, raw.baseAddress, UInt32(raw.count))
-            }
+        for entry in table.entries {
+            let pid = entry.pid
+            let rawPath = ProcessMetadataCache.readRawProcessPath(pid: pid, buffer: &pathBuf) ?? ""
             let resolvedPath: String
-            if pathLen > 0, Int(pathLen) <= pathBuf.count {
-                let rawStr = String(decoding: pathBuf[0..<Int(pathLen)], as: UTF8.self)
-                resolvedPath = URL(fileURLWithPath: rawStr).resolvingSymlinksInPath().path
+            let appPath: String?
+            let bundleID: String?
+            let ownerName: String
+            if !rawPath.isEmpty {
+                let meta = ProcessMetadataCache.resolveExecutable(rawPath: rawPath)
+                resolvedPath = meta.resolvedExecutable
+                if Self.isSimulatedOSProcess(path: resolvedPath) {
+                    appPath = nil
+                } else if let simApp = meta.simulatorAppPath {
+                    appPath = simApp
+                } else {
+                    appPath = meta.appPath
+                }
+                bundleID = appPath == meta.appPath ? meta.bundleID : appPath.flatMap { ProcessMetadataCache.bundleMetadata(for: $0).bundleID }
+                ownerName = meta.ownerName
             } else {
                 resolvedPath = ""
+                appPath = nil
+                bundleID = nil
+                ownerName = entry.fallbackName
             }
-
-            let fallbackName = Self.safeTupleString(bsdAfter.pbi_name)
-                ?? Self.safeTupleString(bsdAfter.pbi_comm)
-                ?? "pid \(pid)"
-
-            let appPath: String? = {
-                guard !resolvedPath.isEmpty else { return nil }
-                if Self.isSimulatedOSProcess(path: resolvedPath) { return nil }
-                let parts = URL(fileURLWithPath: resolvedPath).pathComponents
-                if Self.isSimulatorHostGUI(path: resolvedPath),
-                   let simIdx = parts.lastIndex(where: { $0 == "Simulator.app" }) {
-                    return NSString.path(withComponents: Array(parts.prefix(simIdx + 1)))
-                }
-                guard let idx = parts.firstIndex(where: { $0.hasSuffix(".app") }) else { return nil }
-                return NSString.path(withComponents: Array(parts.prefix(idx + 1)))
-            }()
 
             records[pid] = ProcRecord(
                 pid: pid,
-                ppid: Int32(bitPattern: bsdAfter.pbi_ppid),
-                uid: bsdAfter.pbi_uid,
-                startSec: bsdAfter.pbi_start_tvsec,
-                startUsec: bsdAfter.pbi_start_tvusec,
-                footprint: footprint,
+                ppid: entry.ppid,
+                uid: entry.uid,
+                startSec: entry.startSeconds,
+                startUsec: entry.startMicroseconds,
+                footprint: entry.footprintBytes,
+                rawPath: rawPath,
                 path: resolvedPath,
-                fallbackName: fallbackName,
-                appPath: appPath
+                fallbackName: entry.fallbackName,
+                appPath: appPath,
+                bundleID: bundleID,
+                ownerName: ownerName
             )
         }
 
-        var mainExecCache: [String: String?] = [:]
         func mainExecutablePath(for appPath: String) -> String? {
-            if let cached = mainExecCache[appPath] { return cached }
-            let resolved = Bundle(path: appPath)?.executableURL?.resolvingSymlinksInPath().path
-            mainExecCache[appPath] = .some(resolved)
-            return resolved
+            ProcessMetadataCache.bundleMetadata(for: appPath).mainExecutablePath
         }
 
         // Resolve browser root PIDs for multi-instance separation without merging independent main instances.
@@ -575,13 +776,17 @@ public enum ProcessFamilyInspector {
         }
 
         var browserAutomationByRoot: [Int32: BrowserAutomationInfo?] = [:]
+        let currentUID = getuid()
         func automationInfo(forBrowserRoot rootPID: Int32) -> BrowserAutomationInfo? {
             if let cached = browserAutomationByRoot[rootPID] {
                 return cached
             }
-            guard let rootRec = records[rootPID], rootRec.uid == getuid(),
-                  let args = BrowserAutomationClassifier.readProcessArguments(pid: rootPID)
-            else {
+            guard let rootRec = records[rootPID], rootRec.uid == currentUID else {
+                browserAutomationByRoot[rootPID] = .some(nil)
+                return nil
+            }
+            let args = ProcessMetadataCache.cachedArguments(for: rootRec.runKey, rawPath: rootRec.rawPath)
+            guard !args.isEmpty else {
                 browserAutomationByRoot[rootPID] = .some(nil)
                 return nil
             }
@@ -601,30 +806,54 @@ public enum ProcessFamilyInspector {
             var count: Int = 0
             var footprint: Double = 0
             var cpu: Double = 0
+            var gpu: Double = 0
             var rootPID: Int32?
             var rootIsRegularApp: Bool = false
             var appPath: String?
             var bundleID: String?
             var automationHint: String?
             var hasSimulatedVolumeProcess: Bool = false
+            var oldestStartSec: UInt64?
+            var members: [(rec: ProcRecord, cpu: Double, gpu: Double, gpuAccSec: Double)] = []
         }
 
+        let currentPID = getpid()
         let recentRunCPU = CPUProcessSampler.recentPerProcessCPU()
         var buckets: [String: Bucket] = [:]
+        var simRootSignature: Set<ProcessRunKey> = []
         // Deterministic sorted PID order prevents hash-seed flip-flopping of rootPID.
         for pid in records.keys.sorted() {
             guard let rec = records[pid] else { continue }
             let runKey = "\(rec.pid):\(rec.startSec):\(rec.startUsec)"
             let procCPU = recentRunCPU[runKey] ?? cpuByPID[Int(rec.pid)] ?? 0
+            let gpuStat = gpuStatsByPID[Int(rec.pid)]
+            let procGPU = gpuStat?.usage ?? 0
+            let procGPUAcc = gpuStat?.accumulatedSeconds ?? 0
+
+            func appendMember(_ b: inout Bucket) {
+                b.count += 1
+                b.footprint += rec.footprint
+                b.cpu += procCPU
+                b.gpu += procGPU
+                if rec.startSec > 0 {
+                    if let cur = b.oldestStartSec {
+                        if rec.startSec < cur { b.oldestStartSec = rec.startSec }
+                    } else {
+                        b.oldestStartSec = rec.startSec
+                    }
+                }
+                b.members.append((rec: rec, cpu: procCPU, gpu: procGPU, gpuAccSec: procGPUAcc))
+            }
 
             if Self.isSimulatorFamilyProcess(path: rec.path) {
                 let key = "simulator:ios"
                 var b = buckets[key] ?? Bucket(id: key, name: "iOS Simulator", kind: .iosSimulator)
-                b.count += 1
-                b.footprint += rec.footprint
-                b.cpu += procCPU
+                appendMember(&b)
                 if Self.isSimulatedOSProcess(path: rec.path) {
                     b.hasSimulatedVolumeProcess = true
+                    if rec.path.hasSuffix("/launchd_sim") || rec.ppid == 1 {
+                        simRootSignature.insert(rec.runKey)
+                    }
                 }
                 if rec.path.hasSuffix("/Simulator.app/Contents/MacOS/Simulator") {
                     b.rootPID = rec.pid
@@ -635,9 +864,10 @@ public enum ProcessFamilyInspector {
             }
 
             if let appPath = rec.appPath {
+                let bundleMeta = ProcessMetadataCache.bundleMetadata(for: appPath)
                 if BrowserAutomationClassifier.isBrowserBundle(appPath: appPath) {
                     let root = browserRootPID(for: rec)
-                    let baseName = Self.displayAppName(appPath: appPath)
+                    let baseName = bundleMeta.displayName
                     if let autoInfo = automationInfo(forBrowserRoot: root), let rootRec = records[root] {
                         let key = "automated-browser:\(root):\(rootRec.startSec)"
                         var b = buckets[key] ?? Bucket(
@@ -646,33 +876,29 @@ public enum ProcessFamilyInspector {
                             kind: .automatedBrowser,
                             rootPID: root,
                             appPath: appPath,
-                            bundleID: Bundle(path: appPath)?.bundleIdentifier,
+                            bundleID: bundleMeta.bundleID,
                             automationHint: autoInfo.displayHint
                         )
-                        b.count += 1
-                        b.footprint += rec.footprint
-                        b.cpu += procCPU
+                        appendMember(&b)
                         buckets[key] = b
                         continue
                     }
                 }
 
-                let bundleID = Bundle(path: appPath)?.bundleIdentifier
+                let bundleID = bundleMeta.bundleID
                 let isAppleSystem = appPath.hasPrefix("/System/")
                     || ((bundleID ?? "").hasPrefix("com.apple.") && appPath != "/Applications/Xcode.app")
                 let kind: ProcessFamilyKind = isAppleSystem ? .systemService : .userApp
                 let key = "app:\(appPath)"
                 var b = buckets[key] ?? Bucket(
                     id: key,
-                    name: Self.displayAppName(appPath: appPath),
+                    name: bundleMeta.displayName,
                     kind: kind,
                     appPath: appPath,
                     bundleID: bundleID
                 )
-                b.count += 1
-                b.footprint += rec.footprint
-                b.cpu += procCPU
-                if let bundleExec = mainExecutablePath(for: appPath), rec.path == bundleExec {
+                appendMember(&b)
+                if let bundleExec = bundleMeta.mainExecutablePath, rec.path == bundleExec {
                     let isRegular = NSRunningApplication(processIdentifier: rec.pid)?.activationPolicy == .regular
                     if b.rootPID == nil || (isRegular && !b.rootIsRegularApp) {
                         b.rootPID = rec.pid
@@ -686,33 +912,32 @@ public enum ProcessFamilyInspector {
             if rec.path.hasSuffix("/WindowServer") {
                 let key = "sys:WindowServer"
                 var b = buckets[key] ?? Bucket(id: key, name: "WindowServer", kind: .systemService, rootPID: rec.pid)
-                b.count += 1
-                b.footprint += rec.footprint
-                b.cpu += procCPU
+                appendMember(&b)
                 buckets[key] = b
                 continue
             }
 
-            let owner = (!rec.path.isEmpty ? ProcessOwnerRegistry.owner(for: rec.path) : nil)
-                ?? (!rec.path.isEmpty ? URL(fileURLWithPath: rec.path).lastPathComponent : rec.fallbackName)
+            let owner = rec.ownerName
             let isSys = rec.uid == 0 || rec.path.hasPrefix("/System/") || rec.path.hasPrefix("/usr/libexec/") || rec.path.hasPrefix("/sbin/") || rec.path.hasPrefix("/usr/sbin/")
             let kind: ProcessFamilyKind = isSys ? .systemService : .cliOrDaemon
             let key = "\(kind.rawValue):\(owner):\(rec.pid)"
-            buckets[key] = Bucket(
+            var b = Bucket(
                 id: key,
                 name: owner,
                 kind: kind,
-                count: 1,
-                footprint: rec.footprint,
-                cpu: procCPU,
                 rootPID: rec.pid
             )
+            appendMember(&b)
+            buckets[key] = b
         }
 
-        // Only query `xcrun simctl` if simulated volume processes were actually seen.
+        // Only query `xcrun simctl` if simulated volume processes were actually seen, gated on launchd_sim signature.
         var bootedDevices: [BootedSimulatorDevice] = []
         if querySimulators, let simBucket = buckets["simulator:ios"], simBucket.hasSimulatedVolumeProcess {
-            bootedDevices = SimulatorControl.listBootedDevices()
+            bootedDevices = SimulatorControl.listBootedDevices(
+                useCache: true,
+                simulatorSignature: simRootSignature.isEmpty ? nil : simRootSignature
+            )
         }
         // Drop idle simulator bucket when no simulated OS processes are booted.
         if let simBucket = buckets["simulator:ios"], !simBucket.hasSimulatedVolumeProcess, bootedDevices.isEmpty {
@@ -732,16 +957,161 @@ public enum ProcessFamilyInspector {
             selectedBuckets.append(b)
         }
         for b in sortedBuckets.dropFirst(min(limit, sortedBuckets.count)) {
-            let mustKeep = b.cpu >= 15.0 || b.kind == .iosSimulator || b.kind == .automatedBrowser
+            let mustKeep = b.cpu >= 15.0 || b.gpu >= 5.0 || b.kind == .iosSimulator || b.kind == .automatedBrowser
             if mustKeep, seenIDs.insert(b.id).inserted {
                 selectedBuckets.append(b)
             }
         }
 
+        func buildMembers(for bucket: Bucket) -> [ProcessFamilyMember] {
+            guard !bucket.members.isEmpty else { return [] }
+            let mainExec = bucket.appPath.flatMap { mainExecutablePath(for: $0) }
+            // Keep top active/memory members + oldest long-running members (bounded to 48 for UI responsiveness).
+            let byLoad = bucket.members.sorted { a, b in
+                let loadA = a.gpu * 2.0 + a.cpu
+                let loadB = b.gpu * 2.0 + b.cpu
+                if loadA != loadB { return loadA > loadB }
+                if a.rec.footprint != b.rec.footprint { return a.rec.footprint > b.rec.footprint }
+                return a.rec.pid < b.rec.pid
+            }
+            var chosen: [(rec: ProcRecord, cpu: Double, gpu: Double, gpuAccSec: Double)] = []
+            var seenPIDs: Set<Int32> = []
+            for item in byLoad.prefix(40) {
+                if seenPIDs.insert(item.rec.pid).inserted {
+                    chosen.append(item)
+                }
+            }
+            if bucket.members.count > chosen.count {
+                let byOldest = bucket.members
+                    .filter { $0.rec.startSec > 0 }
+                    .sorted { $0.rec.startSec < $1.rec.startSec }
+                for item in byOldest where chosen.count < 48 {
+                    if seenPIDs.insert(item.rec.pid).inserted {
+                        chosen.append(item)
+                    }
+                }
+            }
+
+            var built: [ProcessFamilyMember] = []
+            built.reserveCapacity(chosen.count)
+            for item in chosen {
+                let rec = item.rec
+                let leaf = !rec.path.isEmpty ? ProcessMetadataCache.lastPathComponent(rec.path) : rec.fallbackName
+                let identity: MonitoredProcessIdentity? = !rec.path.isEmpty ? MonitoredProcessIdentity(
+                    pid: rec.pid,
+                    startSeconds: rec.startSec,
+                    startMicroseconds: rec.startUsec,
+                    executable: rec.path,
+                    appPath: rec.appPath,
+                    bundleID: bucket.bundleID,
+                    ownerName: bucket.name
+                ) : nil
+
+                let isMainExec = (mainExec != nil && rec.path == mainExec)
+                let runningApp = isMainExec ? NSRunningApplication(processIdentifier: rec.pid) : nil
+                let isRegularApp = runningApp?.activationPolicy == .regular
+                    && bucket.bundleID != nil
+                    && runningApp?.bundleIdentifier == bucket.bundleID
+                    && runningApp?.bundleURL.map({ ProcessMetadataCache.canonicalPath($0.path) }) == rec.appPath
+                    && runningApp?.executableURL.map({ ProcessMetadataCache.canonicalPath($0.path) }) == rec.path
+                let isAutoBrowserRoot = (bucket.kind == .automatedBrowser && bucket.rootPID == rec.pid)
+
+                // Read argv via lifetime cache keyed by (pid, startSec, startUsec, rawPath).
+                let args: [String]
+                if rec.uid == currentUID, rec.pid != currentPID, !isRegularApp, !rec.path.isEmpty {
+                    args = ProcessMetadataCache.cachedArguments(for: rec.runKey, rawPath: rec.rawPath)
+                } else {
+                    args = []
+                }
+
+                let role = ProcessSubprocessClassifier.classify(
+                    executablePath: rec.path,
+                    appPath: rec.appPath,
+                    bundleID: bucket.bundleID,
+                    mainExecutablePath: mainExec,
+                    arguments: args,
+                    isRegularUserApp: isRegularApp,
+                    isAutomatedBrowser: isAutoBrowserRoot,
+                    uid: rec.uid,
+                    currentUID: currentUID,
+                    pid: rec.pid,
+                    currentPID: currentPID
+                )
+
+                let directAction: MonitorDirectProcessAction? = {
+                    guard let identity,
+                          rec.uid == currentUID,
+                          rec.pid > 1,
+                          rec.pid != currentPID
+                    else { return nil }
+                    switch role {
+                    case .systemService:
+                        return nil
+                    case .gpuHelper:
+                        return .resetGPUProcess(identity)
+                    case .rendererHelper:
+                        return .terminateRenderer(identity)
+                    case .automatedBrowser:
+                        return .terminateAutomatedBrowser(identity)
+                    case .mainApp:
+                        if isRegularApp,
+                           let bid = bucket.bundleID?.lowercased(),
+                           !bid.hasPrefix("com.apple."),
+                           !bid.hasPrefix("com.macdefier.") {
+                            return .quitApplication(identity)
+                        }
+                        return nil
+                    case .extensionOrPlugin, .languageServer, .networkService, .mediaService, .utilityHelper, .backgroundWorker:
+                        guard !isRegularApp,
+                              RunawayProcessClassifier.isSafeUserBackgroundProcess(
+                                  executablePath: rec.path,
+                                  appPath: rec.appPath,
+                                  bundleID: bucket.bundleID,
+                                  uid: rec.uid,
+                                  currentUID: currentUID,
+                                  pid: rec.pid,
+                                  currentPID: currentPID
+                              )
+                        else { return nil }
+                        return .terminateBackgroundProcess(identity)
+                    }
+                }()
+
+                built.append(ProcessFamilyMember(
+                    pid: Int(rec.pid),
+                    name: leaf,
+                    role: role,
+                    cpuUsage: item.cpu,
+                    gpuUsage: item.gpu,
+                    cumulativeGPUSeconds: item.gpuAccSec,
+                    footprintBytes: rec.footprint,
+                    startSeconds: rec.startSec,
+                    startMicroseconds: rec.startUsec,
+                    isMainProcess: role == .mainApp || bucket.rootPID == rec.pid,
+                    identity: identity,
+                    directAction: directAction
+                ))
+            }
+            return built
+        }
+
         var result: [ProcessFamilySummary] = []
         result.reserveCapacity(selectedBuckets.count)
         for b in selectedBuckets {
-            let rootIdentity = b.rootPID.flatMap { MonitoredProcessIdentity.read(pid: $0) }
+            let rootIdentity: MonitoredProcessIdentity? = b.rootPID.flatMap { rootPID in
+                if let rec = records[rootPID], !rec.path.isEmpty {
+                    return MonitoredProcessIdentity(
+                        pid: rec.pid,
+                        startSeconds: rec.startSec,
+                        startMicroseconds: rec.startUsec,
+                        executable: rec.path,
+                        appPath: rec.appPath,
+                        bundleID: rec.bundleID ?? b.bundleID,
+                        ownerName: rec.ownerName
+                    )
+                }
+                return MonitoredProcessIdentity.read(pid: rootPID)
+            }
             let hasActiveSim = b.kind == .iosSimulator && (b.hasSimulatedVolumeProcess || !bootedDevices.isEmpty)
             result.append(ProcessFamilySummary(
                 id: b.id,
@@ -756,7 +1126,9 @@ public enum ProcessFamilyInspector {
                 bundleID: b.bundleID,
                 automationHint: b.automationHint,
                 bootedSimulators: b.kind == .iosSimulator ? bootedDevices : [],
-                hasActiveSimulatedOS: hasActiveSim
+                hasActiveSimulatedOS: hasActiveSim,
+                oldestStartSeconds: b.oldestStartSec,
+                members: buildMembers(for: b)
             ))
         }
         return result

@@ -402,6 +402,48 @@ final class PathGateTests: XCTestCase {
         XCTAssertTrue(PathGate.isSafeForUninstall(home + "/Library/Application Support/Google/Chrome", target: chromeTarget))
         XCTAssertFalse(PathGate.isSafeForUninstall(home + "/Library/Application Support/Google", target: chromeTarget))
     }
+
+    // MARK: - Adversarial regressions (firmlink, Unicode NFC/NFD, multi-hop dangling symlinks)
+
+    func testDataVolumeFirmlinkPrefixBlockedJustLikeRootPath() {
+        let dataSSH = "/System/Volumes/Data" + home + "/.ssh/id_rsa"
+        let dataDocs = "/System/Volumes/Data" + home + "/Documents/secret.pdf"
+        XCTAssertTrue(PathGate.isSensitiveHardBlocked(dataSSH), dataSSH)
+        XCTAssertFalse(PathGate.isSafeToTrash(dataSSH), dataSSH)
+        XCTAssertFalse(PathGate.isPathAllowedForScan(dataSSH), dataSSH)
+        XCTAssertTrue(PathGate.isSensitiveHardBlocked(dataDocs), dataDocs)
+        XCTAssertFalse(PathGate.isSafeToTrash(dataDocs), dataDocs)
+    }
+
+    func testUnicodeNFCAndNFDComponentBoundarySafety() {
+        let nfcHome = "/Users/caf\u{00E9}" // precomposed é
+        let nfdHome = "/Users/cafe\u{0301}" // decomposed e + combining acute
+        let nfdDoc = nfdHome + "/Documents/notes.txt"
+        XCTAssertTrue(PathGate.isSensitiveHardBlocked(nfdDoc, home: nfcHome))
+        XCTAssertFalse(PathGate.isSafeToTrash(nfdDoc, home: nfcHome))
+        // Sibling directory with extra suffix must never match allowed prefix
+        let siblingCache = nfcHome + "/Library/CachesEvil/file.bin"
+        XCTAssertFalse(PathGate.isSafeToTrash(siblingCache, home: nfcHome))
+    }
+
+    func testMultiHopDanglingSymlinkResolvesAllHopsToSensitiveTarget() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+            .appendingPathComponent("PathGateMultiHop-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let targetDangling = home + "/.ssh/nonexistent-key-\(UUID().uuidString)"
+        let hop2 = tmp.appendingPathComponent("hop2")
+        let hop1 = tmp.appendingPathComponent("hop1")
+        try fm.createSymbolicLink(atPath: hop2.path, withDestinationPath: targetDangling)
+        try fm.createSymbolicLink(atPath: hop1.path, withDestinationPath: hop2.path)
+
+        let normalized = PathGate.normalize(hop1.path)
+        XCTAssertTrue(normalized.contains("/.ssh/"), "expected multi-hop symlink to resolve to ~/.ssh, got \(normalized)")
+        XCTAssertTrue(PathGate.isSensitiveHardBlocked(hop1.path))
+        XCTAssertFalse(PathGate.isSafeToTrash(hop1.path))
+    }
 }
 
 final class AppQueryMatcherTests: XCTestCase {

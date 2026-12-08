@@ -7,9 +7,10 @@ import CleanupKit
 /// Findings first; read-only live detail stays visible below the diagnosis.
 struct DiagnosticView: View {
     @EnvironmentObject private var monitor: MonitorService
-    @StateObject private var scan = DiagnosticScanService.shared
+    @ObservedObject private var scan = DiagnosticScanService.shared
+    @ObservedObject private var avatarStore = LocalIdentity.AvatarStore.shared
     /// Drive re-localization of baked finding strings when Settings language changes.
-    @AppStorage(AppLanguage.storageKey) private var appLanguageRaw: String = AppLanguage.chinese.rawValue
+    @AppStorage(AppLanguage.storageKey) private var appLanguageRaw: String = AppLanguage.systemPreferred.rawValue
 
     var onOpenMonitor: (DiagnosticFinding?) -> Void
     var onOpenCleanupAndScan: (DiagnosticFinding?) -> Void
@@ -25,10 +26,11 @@ struct DiagnosticView: View {
     }
 
     var body: some View {
+        let breakdown = scoreBreakdown
         ScrollView {
             VStack(alignment: .leading, spacing: MDTheme.sectionSpacing) {
                 header
-                pendingOverview
+                pendingOverview(breakdown: breakdown)
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
                         Text(L10n.t("workbench.live_details"))
@@ -37,13 +39,14 @@ struct DiagnosticView: View {
                         Spacer()
                     }
                     WorkbenchLiveReadings()
-                    overviewAndReasons
+                    overviewAndReasons(breakdown: breakdown)
                 }
             }
             .mdScrollPageTop()
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .onAppear {
+            avatarStore.loadIfNeeded()
             aiSettings = AISettingsStore.load()
             // Always resolve finding copy into current UI language (scan may have been Chinese).
             scan.relocalizeForCurrentLanguage(monitor: monitor)
@@ -55,10 +58,6 @@ struct DiagnosticView: View {
         }
         .onChange(of: appLanguageRaw) { _, _ in
             scan.relocalizeForCurrentLanguage(monitor: monitor)
-        }
-        .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
-            // Age existing samples without keeping background samplers or directory walks alive.
-            if !scan.isScanning { scan.relocalizeForCurrentLanguage(monitor: monitor) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .macDefierRefreshCurrentRoute)) { _ in
             guard !scan.isScanning else { return }
@@ -102,11 +101,17 @@ struct DiagnosticView: View {
                     .accessibilityLabel(scan.phaseHint)
             } else if scan.report.scannedAt != .distantPast {
                 Text(scan.report.scannedAt, format: .dateTime.hour().minute())
-                    .font(.caption.monospacedDigit()).foregroundStyle(MDTheme.secondary)
+                    .font(.system(size: 11.5).monospacedDigit())
+                    .foregroundStyle(MDTheme.tertiary)
                     .help(L10n.t("workbench.last_diagnosis"))
             }
 
-            Menu {
+            MDOverflowMenu(
+                label: L10n.t("workbench.diagnosis_options"),
+                systemImage: "ellipsis",
+                controlSize: 26,
+                iconSize: 13
+            ) {
                 Button(L10n.t("common.rescan")) {
                     Task { await scan.scan(monitor: monitor, useAI: false, force: true) }
                 }
@@ -115,10 +120,7 @@ struct DiagnosticView: View {
                         Task { await scan.scan(monitor: monitor, useAI: true, force: true) }
                     }
                 }
-            } label: {
-                Label(L10n.t("workbench.diagnosis_options"), systemImage: "ellipsis.circle")
             }
-            .menuStyle(.borderlessButton).labelsHidden().fixedSize()
             .layoutPriority(1)
             .accessibilityIdentifier("diagnostic.options")
             .disabled(scan.isScanning)
@@ -128,7 +130,7 @@ struct DiagnosticView: View {
     /// 真头像才画圆；拿不到不画剪影/字母（禁 monogram 假头像）
     @ViewBuilder
     private var accountAvatar: some View {
-        if let img = LocalIdentity.accountImage {
+        if let img = avatarStore.image {
             Image(nsImage: img)
                 .resizable()
                 .interpolation(.high)
@@ -141,13 +143,14 @@ struct DiagnosticView: View {
 
     // MARK: - Findings
 
-    private var pendingOverview: some View {
-        VStack(alignment: .leading, spacing: 16) {
+    private func pendingOverview(breakdown: DiagnosticScoreBreakdown) -> some View {
+        let actionableCount = scan.report.findings.reduce(0) { $0 + ($1.kind != .ok ? 1 : 0) }
+        return VStack(alignment: .leading, spacing: 16) {
             Text(scan.isScanning && scan.report.scannedAt == .distantPast
                  ? L10n.t("common.scanning")
-                 : scan.report.findings.filter { $0.kind != .ok }.isEmpty
-                    ? statusTitle
-                    : L10n.t("workbench.diagnosis_count", scan.report.findings.filter { $0.kind != .ok }.count))
+                 : actionableCount == 0
+                    ? L10n.t(breakdown.statusKey)
+                    : L10n.t("workbench.diagnosis_count", actionableCount))
                 .font(.system(size: 22, weight: .bold))
                 .accessibilityIdentifier("diagnostic.summary")
             findingsSection
@@ -206,12 +209,13 @@ struct DiagnosticView: View {
     }
 
     private func findingGroupCard(_ group: (kind: FindingKind, items: [DiagnosticFinding])) -> some View {
-        MDCard(padding: 12) {
-            VStack(alignment: .leading, spacing: 10) {
+        let reserveOverflowSlot = group.items.contains { !rowSecondaryActions($0).isEmpty }
+        return MDCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Text(group.kind.title)
-                        .font(.system(size: 10, weight: .semibold))
-                        .padding(.horizontal, 6)
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(MDTheme.surfaceInset, in: Capsule())
                         .foregroundStyle(MDTheme.secondary)
@@ -223,10 +227,10 @@ struct DiagnosticView: View {
 
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(group.items.enumerated()), id: \.element.id) { idx, f in
-                        findingRow(f)
+                        findingRow(f, reserveOverflowSlot: reserveOverflowSlot)
                         if idx < group.items.count - 1 {
-                            MDRowSeparator(leading: 0)
-                                .padding(.vertical, 6)
+                            MDRowSeparator(leading: 17)
+                                .padding(.vertical, 4)
                         }
                     }
                 }
@@ -235,28 +239,27 @@ struct DiagnosticView: View {
         }
     }
 
-    /// 组内一行：严重度 + 标题/具体原因 + 指标 + 明确主动作
-    private func findingRow(_ f: DiagnosticFinding) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: f.severity == .info ? "info.circle" : "exclamationmark.circle")
-                    .foregroundStyle(severityColor(f.severity))
-                    .accessibilityLabel(f.severity.label)
-                    .padding(.top, 1)
+    /// F · 发现行：7pt 克制状态圆点 + 结论与白话说明 + 中性等宽读数 + 原生中性动作按钮 + 图标式溢出菜单
+    private func findingRow(_ f: DiagnosticFinding, reserveOverflowSlot: Bool) -> some View {
+        let secondaryActions = rowSecondaryActions(f)
+        return HStack(alignment: .center, spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
+                MDStatusDot(
+                    color: severityDotColor(f.severity),
+                    size: 7,
+                    accessibilityLabelText: f.severity.label
+                )
+                .padding(.top, 5)
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(f.title)
                             .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(MDTheme.label)
                             .lineLimit(2)
 
                         if f.id.hasPrefix("ai-") {
-                            Text(L10n.t("common.ai"))
-                                .font(.system(size: 10, weight: .semibold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(MDTheme.surfaceInset, in: Capsule())
-                                .foregroundStyle(MDTheme.accent)
+                            MDTag(text: L10n.t("common.ai"), tone: .neutral)
                                 .help(L10n.t("diag.source_ai_help"))
                         }
                     }
@@ -270,45 +273,55 @@ struct DiagnosticView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-
-                VStack(alignment: .trailing, spacing: 4) {
-                    if let m = f.metric {
-                        Text(m)
-                            .font(.system(size: 12, weight: .bold).monospacedDigit())
-                            .foregroundStyle(severityColor(f.severity))
-                    }
-                    HStack(spacing: 8) {
-                        if f.action != .none {
-                            Button(f.actionTitle) { runAction(f.action, finding: f) }
-                                .buttonStyle(.borderless)
-                                .controlSize(.small)
-                                .font(.system(size: 12, weight: .medium))
-                                .lineLimit(1)
-                        }
-                        let secondaryActions = rowSecondaryActions(f)
-                        if !secondaryActions.isEmpty {
-                            Menu {
-                                ForEach(secondaryActions) { item in
-                                    Button(item.title) { runAction(item.action, finding: f) }
-                                }
-                            } label: {
-                                Label(L10n.t("workbench.finding_options", f.title), systemImage: "ellipsis")
-                            }
-                            .menuStyle(.borderlessButton).labelsHidden().fixedSize()
-                        }
-                    }
-                }
-                .layoutPriority(1)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
+            HStack(alignment: .center, spacing: 10) {
+                if let m = f.metric {
+                    Text(m)
+                        .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(f.severity == .info ? MDTheme.secondary : MDTheme.label)
+                        .lineLimit(1)
+                        .frame(minWidth: 68, alignment: .trailing)
+                }
+
+                if f.action != .none {
+                    Button(f.actionTitle) { runAction(f.action, finding: f) }
+                        .buttonStyle(.bordered)
+                        .tint(nil)
+                        .controlSize(.small)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .frame(minWidth: 100, alignment: .trailing)
+                }
+
+                if !secondaryActions.isEmpty {
+                    MDOverflowMenu(
+                        label: L10n.t("workbench.finding_options", f.title),
+                        systemImage: "ellipsis",
+                        controlSize: 24,
+                        iconSize: 11.5
+                    ) {
+                        ForEach(secondaryActions) { item in
+                            Button(item.title) { runAction(item.action, finding: f) }
+                        }
+                    }
+                } else if reserveOverflowSlot {
+                    Color.clear.frame(width: 24, height: 24)
+                }
+            }
+            .layoutPriority(1)
         }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
         .mdRowHover(cornerRadius: 6)
         .contextMenu {
             if f.action != .none {
                 Button(f.actionTitle) { runAction(f.action, finding: f) }
             }
-            ForEach(rowSecondaryActions(f)) { item in
+            ForEach(secondaryActions) { item in
                 Button(item.title) { runAction(item.action, finding: f) }
             }
             Divider()
@@ -345,25 +358,25 @@ struct DiagnosticView: View {
 
     // MARK: - Score and live signals
 
-    private var overviewAndReasons: some View {
-        MDEqualSplit(spacing: 8) {
-            MDCard(padding: 12, fillHeight: true) {
+    private func overviewAndReasons(breakdown: DiagnosticScoreBreakdown) -> some View {
+        MDEqualSplit(spacing: 10) {
+            MDCard(padding: 14, fillHeight: true) {
                 VStack(alignment: .leading, spacing: 12) {
                     MDSectionTitle(title: L10n.t("diag.score.title"))
-                        .help(scoreMeta)
-                    HStack(spacing: 16) {
+                        .help(scoreMeta(for: breakdown))
+                    HStack(spacing: 18) {
                         MDRing(
-                            progress: Double(scoreBreakdown.total ?? 0) / 100,
-                            lineWidth: 8,
-                            size: 96,
-                            tint: overallTint,
-                            center: scoreBreakdown.total.map(String.init) ?? "—",
-                            caption: statusTitle
+                            progress: Double(breakdown.total ?? 0) / 100,
+                            lineWidth: 6.5,
+                            size: 92,
+                            tint: overallTint(for: breakdown),
+                            center: breakdown.total.map(String.init) ?? "—",
+                            caption: L10n.t(breakdown.statusKey)
                         )
-                        VStack(alignment: .leading, spacing: 8) {
-                            scoreLine(name: L10n.t("diag.score.load"), score: scoreBreakdown.loadScore.map(Double.init), tint: MDTheme.chart2)
-                            scoreLine(name: L10n.t("diag.score.space"), score: scoreBreakdown.spaceScore.map(Double.init), tint: MDTheme.chart3)
-                            scoreLine(name: L10n.t("diag.score.memory"), score: scoreBreakdown.memoryScore.map(Double.init), tint: MDTheme.chart1)
+                        VStack(alignment: .leading, spacing: 10) {
+                            scoreLine(name: L10n.t("diag.score.load"), score: breakdown.loadScore.map(Double.init))
+                            scoreLine(name: L10n.t("diag.score.space"), score: breakdown.spaceScore.map(Double.init))
+                            scoreLine(name: L10n.t("diag.score.memory"), score: breakdown.memoryScore.map(Double.init))
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -372,14 +385,23 @@ struct DiagnosticView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         } right: {
-            MDCard(padding: 12, fillHeight: true) {
-                VStack(alignment: .leading, spacing: 8) {
+            MDCard(padding: 14, fillHeight: true) {
+                VStack(alignment: .leading, spacing: 10) {
                     MDSectionTitle(title: L10n.t("diag.live.title"))
-                    ForEach(liveHints, id: \.self) { line in
-                        Text("· \(line)")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(MDTheme.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 7) {
+                        ForEach(liveHints, id: \.self) { line in
+                            HStack(alignment: .top, spacing: 8) {
+                                Circle()
+                                    .fill(MDTheme.tertiary.opacity(0.75))
+                                    .frame(width: 4, height: 4)
+                                    .padding(.top, 6)
+                                Text(line)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(MDTheme.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
                     }
                     Spacer(minLength: 0)
                 }
@@ -401,6 +423,12 @@ struct DiagnosticView: View {
             quitProcess(pid: finding.processPID, name: finding.processName, expectedIdentity: finding.processIdentity)
         case .quitAutomatedBrowser:
             quitAutomatedBrowser(pid: finding.processPID, name: finding.processName, expectedIdentity: finding.processIdentity)
+        case .terminateRunawayRenderers:
+            terminateRunawayRenderers(targets: finding.runawayTargets, appName: finding.processName, fallbackIdentity: finding.processIdentity)
+        case .resetGPUProcess:
+            resetGPUProcess(identity: finding.processIdentity ?? finding.runawayTargets.first?.identity, name: finding.processName)
+        case .terminateBackgroundProcess:
+            terminateBackgroundProcess(identity: finding.processIdentity ?? finding.runawayTargets.first?.identity, name: finding.processName)
         case .shutdownSimulators:
             shutdownSimulators()
         case .openMister: onOpenMister()
@@ -431,6 +459,101 @@ struct DiagnosticView: View {
         }
         Task {
             try? await Task.sleep(nanoseconds: 900_000_000)
+            await scan.scan(monitor: monitor, useAI: false, force: true)
+            isActionInFlight = false
+        }
+    }
+
+    private func terminateRunawayRenderers(
+        targets: [RunawayProcessFinding],
+        appName: String?,
+        fallbackIdentity: MonitoredProcessIdentity?
+    ) {
+        guard !isActionInFlight else { return }
+        let verified = DefierActionGuard.validatedRunawayRendererIdentities(
+            identities: targets.isEmpty ? nil : targets.map(\.identity),
+            fallbackIdentity: fallbackIdentity
+        )
+        guard !verified.isEmpty else {
+            quitMessage = L10n.t("diag.quit.blocked")
+            return
+        }
+        let shown = appName ?? targets.first?.appName ?? verified[0].ownerName
+        let pidList = verified.map { String($0.pid) }.joined(separator: ", ")
+        let alert = NSAlert()
+        alert.messageText = L10n.t("monitor.runaway.confirm_renderers_title", shown, verified.count)
+        alert.informativeText = L10n.t("monitor.runaway.confirm_renderers_body", pidList)
+        alert.addButton(withTitle: L10n.t("diag.act.quit_runaway_renderers_count", verified.count))
+        alert.addButton(withTitle: L10n.t("diag.quit.confirm_cancel"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        isActionInFlight = true
+        let batch = RunawaySubprocessExit.terminateRenderers(verified)
+        if !batch.requested.isEmpty {
+            quitMessage = L10n.t("monitor.runaway.sent_renderers", shown, batch.requested.count)
+        } else {
+            quitMessage = L10n.t("diag.quit.fail", shown)
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 1_400_000_000)
+            _ = await monitor.refreshAfterProcessAction()
+            await scan.scan(monitor: monitor, useAI: false, force: true)
+            isActionInFlight = false
+        }
+    }
+
+    private func resetGPUProcess(identity: MonitoredProcessIdentity?, name: String?) {
+        guard !isActionInFlight else { return }
+        guard let expected = identity,
+              let verified = RunawaySubprocessExit.validatedGPUHelperIdentity(pid: expected.pid, expected: expected)
+        else {
+            quitMessage = L10n.t("diag.quit.blocked")
+            return
+        }
+        let shown = name ?? verified.ownerName
+        let alert = NSAlert()
+        alert.messageText = L10n.t("monitor.runaway.confirm_gpu_title", shown)
+        alert.informativeText = L10n.t("monitor.runaway.confirm_gpu_body", Int(verified.pid))
+        alert.addButton(withTitle: L10n.t("monitor.runaway.reset_gpu"))
+        alert.addButton(withTitle: L10n.t("diag.quit.confirm_cancel"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        isActionInFlight = true
+        if RunawaySubprocessExit.resetGPUProcess(verified) == .requested {
+            quitMessage = L10n.t("monitor.runaway.sent_gpu", shown, Int(verified.pid))
+        } else {
+            quitMessage = L10n.t("diag.quit.fail", shown)
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 1_400_000_000)
+            _ = await monitor.refreshAfterProcessAction()
+            await scan.scan(monitor: monitor, useAI: false, force: true)
+            isActionInFlight = false
+        }
+    }
+
+    private func terminateBackgroundProcess(identity: MonitoredProcessIdentity?, name: String?) {
+        guard !isActionInFlight else { return }
+        guard let expected = identity,
+              let verified = RunawaySubprocessExit.validatedBackgroundProcessIdentity(pid: expected.pid, expected: expected)
+        else {
+            quitMessage = L10n.t("diag.quit.blocked")
+            return
+        }
+        let shown = name ?? verified.ownerName
+        let alert = NSAlert()
+        alert.messageText = L10n.t("monitor.runaway.confirm_bg_title", shown)
+        alert.informativeText = L10n.t("monitor.runaway.confirm_bg_body", Int(verified.pid))
+        alert.addButton(withTitle: L10n.t("diag.act.terminate_bg_process"))
+        alert.addButton(withTitle: L10n.t("diag.quit.confirm_cancel"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        isActionInFlight = true
+        if RunawaySubprocessExit.terminateBackgroundProcess(verified) == .requested {
+            quitMessage = L10n.t("monitor.runaway.sent_bg", shown, Int(verified.pid))
+        } else {
+            quitMessage = L10n.t("diag.quit.fail", shown)
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 1_400_000_000)
+            _ = await monitor.refreshAfterProcessAction()
             await scan.scan(monitor: monitor, useAI: false, force: true)
             isActionInFlight = false
         }
@@ -506,11 +629,11 @@ struct DiagnosticView: View {
 
     // MARK: - Metrics / copy
 
-    private func severityColor(_ s: FindingSeverity) -> Color {
+    private func severityDotColor(_ s: FindingSeverity) -> Color {
         switch s {
         case .high: return MDTheme.danger
         case .warn: return MDTheme.warning
-        case .info: return MDTheme.secondary
+        case .info: return MDTheme.tertiary.opacity(0.65)
         }
     }
 
@@ -552,42 +675,54 @@ struct DiagnosticView: View {
         )
     }
 
-    private var scoreMeta: String {
+    private func scoreMeta(for breakdown: DiagnosticScoreBreakdown) -> String {
         if scan.report.cleanupIsPartial { return L10n.t("diag.find.cleanup_partial_detail") }
         if !monitor.snapshot.systemDiskIsFresh() { return L10n.t("diag.find.storage_unknown_detail") }
-        if !scoreBreakdown.isComplete { return L10n.t("diag.find.metrics_unknown_detail") }
-        if scoreBreakdown.includesCleanupScan {
+        if !breakdown.isComplete { return L10n.t("diag.find.metrics_unknown_detail") }
+        if breakdown.includesCleanupScan {
             return L10n.t("diag.score.meta_full")
         }
         return L10n.t("diag.score.meta_partial")
     }
 
-    private var overallTint: Color {
-        guard let s = scoreBreakdown.total else { return MDTheme.secondary }
+    /// Honest living score palette: fresh green for good, calm jade-teal for fair, warm amber only when tight.
+    private func overallTint(for breakdown: DiagnosticScoreBreakdown) -> Color {
+        guard let s = breakdown.total else { return MDTheme.meterSubtle }
         if s >= 85 { return MDTheme.success }
-        if s >= 65 { return MDTheme.warning }
+        if s >= 65 { return MDTheme.meterCalm }
         if s >= 40 { return MDTheme.warning }
         return MDTheme.danger
     }
-    private func scoreLine(name: String, score: Double?, tint: Color) -> some View {
-        HStack(spacing: 6) {
+
+    private func subScoreTint(_ score: Double?) -> Color {
+        guard let score else { return MDTheme.meterSubtle }
+        if score >= 80 { return MDTheme.success }
+        if score >= 60 { return MDTheme.meterCalm }
+        if score >= 40 { return MDTheme.warning }
+        return MDTheme.danger
+    }
+
+    private func scoreLine(name: String, score: Double?) -> some View {
+        HStack(spacing: 8) {
             Text(name)
                 .font(.system(size: 12))
                 .foregroundStyle(MDTheme.secondary)
                 .lineLimit(1)
-                .frame(width: 56, alignment: .leading)
+                .frame(width: 48, alignment: .leading)
             GeometryReader { g in
                 ZStack(alignment: .leading) {
                     Capsule().fill(MDTheme.surfaceInset)
                     if let score {
-                        Capsule().fill(tint).frame(width: max(4, g.size.width * score / 100))
+                        Capsule()
+                            .fill(subScoreTint(score))
+                            .frame(width: max(4, g.size.width * score / 100))
                     }
                 }
             }
-            .frame(height: 6)
+            .frame(height: 5)
             Text(score.map { String(Int($0)) } ?? "—")
-                .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(MDTheme.secondary)
+                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(MDTheme.label)
                 .frame(width: 28, alignment: .trailing)
         }
     }

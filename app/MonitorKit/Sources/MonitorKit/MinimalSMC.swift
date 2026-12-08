@@ -128,7 +128,20 @@ enum MinimalSMC {
         let device = IOIteratorNext(iterator)
         guard device != 0 else { return false }
         defer { IOObjectRelease(device) }
-        return IOServiceOpen(device, mach_task_self_, 0, &connection) == KERN_SUCCESS && connection != 0
+        var conn: io_connect_t = 0
+        guard IOServiceOpen(device, mach_task_self_, 0, &conn) == KERN_SUCCESS, conn != 0 else {
+            if conn != 0 { IOServiceClose(conn) }
+            return false
+        }
+        connection = conn
+        return true
+    }
+
+    private static func resetConnection() {
+        if connection != 0 {
+            IOServiceClose(connection)
+            connection = 0
+        }
     }
 
     // MARK: - SMC structs (match Stats)
@@ -178,6 +191,13 @@ enum MinimalSMC {
     private static let readKeyInfo: UInt8 = 9
     private static let readBytes: UInt8 = 5
 
+    /// 不可变硬件 KeyInfo 缓存（含负缓存）：消除每 5 秒对 30-40 个键重复发起的 readKeyInfo 内核调用与无效键探测。
+    private struct CachedKeyMeta {
+        let dataSize: IOByteCount32
+        let typeName: String
+    }
+    private static var keyMetaCache: [UInt32: CachedKeyMeta?] = [:]
+
     private static func fourCC(_ str: String) -> UInt32 {
         str.utf8.prefix(4).reduce(0) { $0 << 8 | UInt32($1) }
     }
@@ -194,23 +214,52 @@ enum MinimalSMC {
     }
 
     private static func getValue(_ key: String) -> Double? {
+        let code = fourCC(key)
+        let meta: CachedKeyMeta
+        if let entry = keyMetaCache[code] {
+            guard let existing = entry else { return nil }
+            meta = existing
+        } else {
+            var infoInput = KeyData()
+            var infoOutput = KeyData()
+            infoInput.key = code
+            infoInput.data8 = readKeyInfo
+            let kr = call(kernelIndex, input: &infoInput, output: &infoOutput)
+            guard kr == KERN_SUCCESS else {
+                // Transient IPC / sleep-wake error: reset stale user client, never poison negative cache.
+                resetConnection()
+                return nil
+            }
+            guard infoOutput.result == 0,
+                  infoOutput.keyInfo.dataSize > 0, infoOutput.keyInfo.dataSize <= 32
+            else {
+                // Only negative-cache definitive key-not-found (0x84) or permanently unsupported data size.
+                if infoOutput.result == 0x84 || (infoOutput.result == 0 && (infoOutput.keyInfo.dataSize == 0 || infoOutput.keyInfo.dataSize > 32)) {
+                    keyMetaCache[code] = Optional<CachedKeyMeta>.none
+                }
+                return nil
+            }
+            let resolved = CachedKeyMeta(
+                dataSize: infoOutput.keyInfo.dataSize,
+                typeName: typeString(infoOutput.keyInfo.dataType)
+            )
+            keyMetaCache[code] = resolved
+            meta = resolved
+        }
+
         var input = KeyData()
         var output = KeyData()
-        input.key = fourCC(key)
-        input.data8 = readKeyInfo
-        var kr = call(kernelIndex, input: &input, output: &output)
-        guard kr == KERN_SUCCESS, output.result == 0 else { return nil }
-
-        let dataSize = output.keyInfo.dataSize
-        let dataType = output.keyInfo.dataType
-        guard dataSize > 0, dataSize <= 32 else { return nil }
-
-        input.keyInfo.dataSize = dataSize
+        input.key = code
+        input.keyInfo.dataSize = meta.dataSize
         input.data8 = readBytes
-        kr = call(kernelIndex, input: &input, output: &output)
-        guard kr == KERN_SUCCESS, output.result == 0 else { return nil }
-        let bytes = withUnsafeBytes(of: output.bytes) { Array($0.prefix(Int(dataSize))) }
-        return decode(type: typeString(dataType), bytes: bytes)
+        let kr = call(kernelIndex, input: &input, output: &output)
+        guard kr == KERN_SUCCESS else {
+            resetConnection()
+            return nil
+        }
+        guard output.result == 0 else { return nil }
+        let bytes = withUnsafeBytes(of: output.bytes) { Array($0.prefix(Int(meta.dataSize))) }
+        return decode(type: meta.typeName, bytes: bytes)
     }
 
     static func decode(type: String, bytes: [UInt8]) -> Double? {

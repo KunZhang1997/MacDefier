@@ -100,7 +100,8 @@ final class DiagnosticScanService: ObservableObject {
 
         // Reconcile retained LaunchAgent services with SoftwareService mutations & on-disk existence
         var workingReport = report
-        if let latestServicesAt = SoftwareService.shared.lastServicesInventoryAt,
+        if !SoftwareService.shared.servicesProbeFailed,
+           let latestServicesAt = SoftwareService.shared.lastServicesInventoryAt,
            latestServicesAt > workingReport.scannedAt {
             workingReport.retainedUserServices = SoftwareService.shared.userServices.filter {
                 !SoftwareService.shared.isServiceTrashed($0) && FileManager.default.fileExists(atPath: $0.plistPath)
@@ -155,20 +156,69 @@ final class DiagnosticScanService: ObservableObject {
         lastAICompletedAt = nil
         var rawAI: String?
         var chatActions: [DefierAction] = []
-        phaseHint = L10n.t("diag.phase.monitor")
-
         phaseHint = L10n.t("diag.phase.junk")
-        // 诊断页只用轻量粗算，禁止跑清理页完整 Junk 扫描（大文件/孤儿/开发者类）
-        let groups = await junkScanner.scan(profile: .diagnosticLite) { [weak self] _, hint in
-            Task { @MainActor in
-                guard let self, self.scanGeneration == gen else { return }
-                if hint.isEmpty {
-                    self.phaseHint = L10n.t("diag.phase.junk")
-                } else {
-                    self.phaseHint = ScanProgressL10n.localize(hint)
+
+        // 并发启动独立采集域：轻量垃圾扫（优先复用 60s 内新鲜清理缓存）‖ 后台服务（复用软件页新鲜且成功的缓存）‖ 仅 useAI 时才扫 App 清单
+        let reusableCleanupGroups: [CleanupCategoryGroup]? = {
+            guard !force,
+                  CleanupService.shared.hasFreshPreview,
+                  let completedAt = CleanupService.shared.lastScanCompletedAt,
+                  Date().timeIntervalSince(completedAt) <= 60
+            else { return nil }
+            let liteCats: Set<CleanupCategory> = [.userCache, .userLogs, .temp, .trash]
+            let matched = CleanupService.shared.groups.filter { liteCats.contains($0.category) }
+            return matched.isEmpty ? nil : matched
+        }()
+        let reusableApps: [InstalledApp]? = {
+            if !useAI { return [] } // DiagnosticScanEngine.buildReport 在 appSizesAvailable == false 时忽略 apps
+            if !force, SoftwareService.shared.hasFreshInventory { return SoftwareService.shared.apps }
+            return nil
+        }()
+        let reusableServices: [UserLaunchAgentItem]? = {
+            if !force,
+               SoftwareService.shared.hasFreshServicesInventory,
+               !SoftwareService.shared.servicesProbeFailed {
+                return SoftwareService.shared.userServices.filter {
+                    !SoftwareService.shared.isServiceTrashed($0) && FileManager.default.fileExists(atPath: $0.plistPath)
                 }
             }
-        }
+            return nil
+        }()
+
+        async let groupsTask: [CleanupCategoryGroup] = {
+            if let reusableCleanupGroups { return reusableCleanupGroups }
+            return await junkScanner.scan(profile: .diagnosticLite) { [weak self] _, hint in
+                Task { @MainActor in
+                    guard let self, self.scanGeneration == gen else { return }
+                    self.phaseHint = hint.isEmpty ? L10n.t("diag.phase.junk") : ScanProgressL10n.localize(hint)
+                }
+            }
+        }()
+        async let appsTask: [InstalledApp] = {
+            if let reusableApps { return reusableApps }
+            let worker = Task.detached(priority: .userInitiated) {
+                AppInventory.fetchInstalledApps(computeSize: false)
+            }
+            return await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+        }()
+        async let servicesTask: [UserLaunchAgentItem] = {
+            if let reusableServices { return reusableServices }
+            let worker = Task.detached(priority: .utility) {
+                UserLaunchAgentService.scan(isCancelled: { Task.isCancelled }).items
+            }
+            return await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+        }()
+        async let coreSamplesTask: Void = Self.waitForCoreSamples(monitor: monitor)
+
+        let (groups, apps, userServices, _) = await (groupsTask, appsTask, servicesTask, coreSamplesTask)
 
         // Superseded by a newer scan — leave UI to the newer one; return current report without busy toast.
         if gen != scanGeneration {
@@ -203,43 +253,10 @@ final class DiagnosticScanService: ObservableObject {
             )
         }
 
-        phaseHint = L10n.t("diag.phase.apps")
-        // 首页诊断禁止 computeSize:true：会对每个 App 做 du + 关联数据体积，本机可卡数分钟。
-        // 大体积提示在磁盘不紧时本来也不强调；需要精细体积走「软件」页。
-        let apps = await Task.detached(priority: .userInitiated) {
-            AppInventory.fetchInstalledApps(computeSize: false)
-        }.value
-        let userServices = await Task.detached(priority: .utility) {
-            UserLaunchAgentService.scan(isCancelled: { Task.isCancelled }).items
-        }.value
-
-        if gen != scanGeneration {
-            return DiagnosticChatResult(
-                summary: Self.chatSummary(for: report),
-                actions: report.findings.compactMap { Self.defierAction(from: $0) },
-                report: report,
-                errorHint: nil,
-                wasBusy: false
-            )
-        }
-
-        guard !Task.isCancelled else {
-            if gen == scanGeneration {
-                phaseHint = ""
-                isScanning = false
-            }
-            return DiagnosticChatResult(
-                summary: L10n.t("chat.stopped"),
-                actions: [],
-                report: report,
-                errorHint: nil,
-                wasBusy: false
-            )
-        }
-
         phaseHint = L10n.t("diag.phase.pack")
-        await Self.waitForCoreSamples(monitor: monitor)
-        _ = await monitor.refreshProcessFamiliesNow()
+        if force || !monitor.snapshot.processFamiliesAreFresh() {
+            _ = await monitor.refreshProcessFamiliesNow()
+        }
         guard gen == scanGeneration, !Task.isCancelled else {
             if gen == scanGeneration { phaseHint = ""; isScanning = false }
             return DiagnosticChatResult(summary: Self.chatSummary(for: self.report), actions: [],
@@ -409,12 +426,17 @@ final class DiagnosticScanService: ObservableObject {
         self.report = report
         self.lastScanApps = apps
         self.reportLanguageRaw = AppLanguage.current.rawValue
-        DiagnosticScanStore.save(
-            report: report,
-            useAI: useAI,
-            lastError: lastError,
-            rawAIReply: rawAI
-        )
+        let reportToSave = report
+        let errorToSave = lastError
+        let rawToSave = rawAI
+        Task.detached(priority: .utility) {
+            DiagnosticScanStore.save(
+                report: reportToSave,
+                useAI: useAI,
+                lastError: errorToSave,
+                rawAIReply: rawToSave
+            )
+        }
         phaseHint = ""
         isScanning = false
 
@@ -595,6 +617,12 @@ final class DiagnosticScanService: ObservableObject {
             kind = .quitProcess
         case .quitAutomatedBrowser:
             kind = .quitAutomatedBrowser
+        case .terminateRunawayRenderers:
+            kind = .terminateRunawayRenderers
+        case .resetGPUProcess:
+            kind = .resetGPUProcess
+        case .terminateBackgroundProcess:
+            kind = .terminateBackgroundProcess
         case .shutdownSimulators:
             kind = .shutdownSimulators
         case .openMister:
@@ -614,6 +642,7 @@ final class DiagnosticScanService: ObservableObject {
             processPID: finding.processPID,
             processName: finding.processName,
             processIdentity: finding.processIdentity,
+            processIdentities: finding.runawayTargets.isEmpty ? nil : finding.runawayTargets.map(\.identity),
             metric: finding.metric
         )
     }
@@ -642,6 +671,15 @@ final class DiagnosticScanService: ObservableObject {
             kind = .monitor
         case .quitAutomatedBrowser:
             fa = .quitAutomatedBrowser
+            kind = .monitor
+        case .terminateRunawayRenderers:
+            fa = .terminateRunawayRenderers
+            kind = .monitor
+        case .resetGPUProcess:
+            fa = .resetGPUProcess
+            kind = .monitor
+        case .terminateBackgroundProcess:
+            fa = .terminateBackgroundProcess
             kind = .monitor
         case .shutdownSimulators:
             fa = .shutdownSimulators
@@ -688,6 +726,9 @@ final class DiagnosticScanService: ObservableObject {
         case .openMonitor: return L10n.t("act.open_monitor")
         case .quitProcess: return L10n.t("act.quit_process")
         case .quitAutomatedBrowser: return L10n.t("diag.act.quit_auto_browser")
+        case .terminateRunawayRenderers: return L10n.t("diag.act.quit_runaway_renderers")
+        case .resetGPUProcess: return L10n.t("diag.act.reset_gpu_process")
+        case .terminateBackgroundProcess: return L10n.t("diag.act.terminate_bg_process")
         case .shutdownSimulators: return L10n.t("diag.act.shutdown_sim")
         case .openSettings: return L10n.t("act.open_settings")
         case .openDiagnostic: return L10n.t("act.open_diagnostic")

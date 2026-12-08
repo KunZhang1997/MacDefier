@@ -108,6 +108,38 @@ enum Format {
         return h == 0 ? L10n.t("format.days", d) : L10n.t("format.days_hours", d, h)
     }
 
+    /// Compact cumulative GPU execution duration (e.g. "<1s", "42s", "14m 20s", "1h 36m").
+    static func gpuDuration(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "—" }
+        if seconds < 1 { return "<1s" }
+        let total = Int(seconds.rounded())
+        if total < 60 { return "\(total)s" }
+        let m = total / 60
+        let s = total % 60
+        if m < 60 {
+            return s == 0 ? "\(m)m" : "\(m)m \(s)s"
+        }
+        let h = m / 60
+        let rm = m % 60
+        return rm == 0 ? "\(h)h" : "\(h)h \(rm)m"
+    }
+
+    /// Compact cumulative CPU burn duration localized for runaway diagnostics.
+    static func cpuBurnDuration(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "—" }
+        let s = max(0, Int(seconds.rounded()))
+        if s < 60 { return L10n.t("format.under_1m") }
+        if s < 3600 { return L10n.t("format.minutes", s / 60) }
+        if s < 86400 {
+            let h = s / 3600
+            let m = (s % 3600) / 60
+            return m == 0 ? L10n.t("format.hours", h) : L10n.t("format.hours_mins", h, m)
+        }
+        let d = s / 86400
+        let h = (s % 86400) / 3600
+        return h == 0 ? L10n.t("format.days", d) : L10n.t("format.days_hours", d, h)
+    }
+
     /// Uptime from seconds
     static func uptime(seconds: TimeInterval) -> String {
         let s = max(0, Int(seconds))
@@ -122,5 +154,34 @@ enum Format {
         let d = s / 86400
         let h = (s % 86400) / 3600
         return h == 0 ? L10n.t("format.days", d) : L10n.t("format.days_hours", d, h)
+    }
+
+    /// Process runtime threshold (24h) for highlighting long-running stale processes.
+    static let longRunningProcessThresholdSeconds: TimeInterval = 86_400
+
+    static func isLongRunningProcess(seconds: TimeInterval) -> Bool {
+        seconds.isFinite && seconds >= longRunningProcessThresholdSeconds
+    }
+
+    /// Human-readable process age (e.g., "<1 分钟", "15 分钟", "3 小时 12 分", "3 天 4 小时").
+    static func processAge(seconds: TimeInterval) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "—" }
+        let s = max(0, Int(seconds))
+        if s < 60 { return L10n.t("format.under_1m") }
+        if s < 3600 { return L10n.t("format.minutes", s / 60) }
+        if s < 86400 {
+            let h = s / 3600
+            let m = (s % 3600) / 60
+            return m == 0 ? L10n.t("format.hours", h) : L10n.t("format.hours_mins", h, m)
+        }
+        let d = s / 86400
+        let h = (s % 86400) / 3600
+        return h == 0 ? L10n.t("format.days", d) : L10n.t("format.days_hours", d, h)
+    }
+
+    static func processAge(startSeconds: UInt64, now: Date = Date()) -> String? {
+        guard startSeconds > 0 else { return nil }
+        let elapsed = max(0, now.timeIntervalSince1970 - Double(startSeconds))
+        return processAge(seconds: elapsed)
     }
 }

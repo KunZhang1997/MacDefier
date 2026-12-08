@@ -50,6 +50,18 @@ enum DiskTreemapLayout {
         // Scaling first prevents a finite input set from overflowing its sum.
         let entries = sorted.map { Entry(id: $0.id, weight: $0.weight / largest) }
         let positiveCount = entries.firstIndex { $0.weight == 0 } ?? entries.count
+        guard positiveCount > 0 else { return [] }
+
+        // Precompute exact Kahan suffix sums in O(N) so each row lookup is O(1)
+        // while preserving anti-cancellation precision for tiny final rows.
+        var suffix = [Double](repeating: 0, count: positiveCount + 1)
+        var suffixSum = 0.0
+        var suffixCorr = 0.0
+        for idx in stride(from: positiveCount - 1, through: 0, by: -1) {
+            add(entries[idx].weight, to: &suffixSum, correction: &suffixCorr)
+            suffix[idx] = suffixSum
+        }
+
         var region = Region(left: x, top: y, right: right, bottom: bottom)
         var tiles: [DiskTreemapTile] = []
         tiles.reserveCapacity(entries.count)
@@ -57,23 +69,25 @@ enum DiskTreemapLayout {
 
         while start < positiveCount {
             guard region.width > 0, region.height > 0 else { break }
-            // Recompute the suffix rather than subtracting large rows: a small
-            // final row must not lose its weight through cancellation.
-            let remainingWeight = sum(entries[start..<positiveCount])
+            let remainingWeight = suffix[start]
             var end = start + 1
             var rowWeight = entries[start].weight
+            var rowCorr = 0.0
             var rowWorst = worstAspect(
                 maximum: entries[start].weight, minimum: entries[start].weight,
                 rowWeight: rowWeight, remainingWeight: remainingWeight, region: region
             )
             while end < positiveCount {
-                let nextWeight = sum(entries[start...end])
+                var nextWeight = rowWeight
+                var nextCorr = rowCorr
+                add(entries[end].weight, to: &nextWeight, correction: &nextCorr)
                 let nextWorst = worstAspect(
                     maximum: entries[start].weight, minimum: entries[end].weight,
                     rowWeight: nextWeight, remainingWeight: remainingWeight, region: region
                 )
                 guard nextWorst <= rowWorst else { break }
                 rowWeight = nextWeight
+                rowCorr = nextCorr
                 rowWorst = nextWorst
                 end += 1
             }
@@ -96,17 +110,29 @@ enum DiskTreemapLayout {
         return tiles
     }
 
-    /// Log aspect ratios avoid overflow in squared-side/squared-weight formulas.
+    /// Algebraic worst aspect ratio avoids 6 transcendental log() calls per candidate;
+    /// falls back to log domain only on extreme underflow/overflow ratios.
     private static func worstAspect(
         maximum: Double, minimum: Double, rowWeight: Double,
         remainingWeight: Double, region: Region
     ) -> Double {
         let shortSide = min(region.width, region.height)
         let longSide = max(region.width, region.height)
+        let thickness = longSide * (rowWeight / remainingWeight)
+        let minSide = shortSide * (minimum / rowWeight)
+        let maxSide = shortSide * (maximum / rowWeight)
+        if thickness > 0 && minSide > 0 && maxSide > 0 {
+            let r1 = thickness / minSide
+            let r2 = maxSide / thickness
+            let worst = max(r1, r2)
+            if worst.isFinite {
+                return worst
+            }
+        }
         let logThickness = log(longSide) + log(rowWeight) - log(remainingWeight)
         let logMinimumSide = log(shortSide) + log(minimum) - log(rowWeight)
         let logMaximumSide = log(shortSide) + log(maximum) - log(rowWeight)
-        return max(logThickness - logMinimumSide, logMaximumSide - logThickness)
+        return exp(max(logThickness - logMinimumSide, logMaximumSide - logThickness))
     }
 
     private static func place(

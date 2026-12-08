@@ -80,16 +80,20 @@ public struct DiskUsageSnapshot: Sendable {
         return DiskUsageSnapshot(rootPath: rootPath, nodes: merged, scannedAt: subtree.scannedAt, elapsed: elapsed)
     }
 
-    /// Instantly projects an already-scanned subfolder without re-walking disk.
+    /// Instantly projects an already-scanned subfolder without re-walking disk — O(subtree) instead of O(N).
     public func extractingSubtree(at subRootPath: String) -> DiskUsageSnapshot? {
         let clean = PathGate.standardizeOnly(subRootPath)
         guard let subRoot = nodes[clean], !subRoot.hasTruncatedWalk else { return nil }
         if clean == rootPath { return self }
-        let prefix = clean == "/" ? "/" : clean + "/"
         var extracted: [String: DiskUsageNode] = [:]
-        extracted.reserveCapacity(min(nodes.count, 65_536))
-        for (key, value) in nodes where key == clean || key.hasPrefix(prefix) {
-            extracted[key] = value
+        extracted.reserveCapacity(min(nodes.count, 4_096))
+        var stack: [String] = [clean]
+        while let currentPath = stack.popLast() {
+            guard let node = nodes[currentPath], extracted[currentPath] == nil else { continue }
+            extracted[currentPath] = node
+            if !node.children.isEmpty {
+                stack.append(contentsOf: node.children)
+            }
         }
         return DiskUsageSnapshot(rootPath: clean, nodes: extracted, scannedAt: scannedAt, elapsed: 0)
     }
@@ -358,21 +362,46 @@ public enum DiskUsageScanner {
         isCancelled: () -> Bool = { false }
     ) -> (allocatedBytes: UInt64, isComplete: Bool, entriesVisited: Int) {
         let started = ContinuousClock.now
-        let path = root.standardizedFileURL.path
+        let path = PathGate.standardizeOnly(root.path)
         var visited = Set<FileIdentity>()
         var count = 0
         var totalBytes: UInt64 = 0
         var isComplete = true
         var stopped = false
 
-        func shouldStop() -> Bool {
-            if isCancelled() { return true }
-            if started.duration(to: .now) >= .seconds(budget.maxSeconds) { return true }
-            if count >= budget.maxEntries { return true }
+        @inline(__always)
+        func checkBudget() -> Bool {
+            if stopped { return true }
+            if count >= budget.maxEntries { stopped = true; isComplete = false; return true }
+            if (count & 0x3F) == 0 {
+                if isCancelled() || started.duration(to: .now) >= .seconds(budget.maxSeconds) {
+                    stopped = true
+                    isComplete = false
+                    return true
+                }
+            }
             return false
         }
 
-        func walkSum(_ fd: Int32, depth: Int, device: dev_t) {
+        let bufferSize = 64 * 1024
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 8)
+        defer { buffer.deallocate() }
+
+        var attrList = attrlist()
+        attrList.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        attrList.commonattr =
+            attrgroup_t(bitPattern: Int32(bitPattern: ATTR_CMN_RETURNED_ATTRS)) |
+            attrgroup_t(ATTR_CMN_ERROR) |
+            attrgroup_t(ATTR_CMN_NAME) |
+            attrgroup_t(ATTR_CMN_DEVID) |
+            attrgroup_t(ATTR_CMN_OBJTYPE) |
+            attrgroup_t(ATTR_CMN_FLAGS) |
+            attrgroup_t(ATTR_CMN_FILEID)
+        attrList.fileattr =
+            attrgroup_t(ATTR_FILE_LINKCOUNT) |
+            attrgroup_t(ATTR_FILE_ALLOCSIZE)
+
+        func walkSumFallback(_ fd: Int32, depth: Int, device: dev_t) {
             guard let directory = fdopendir(fd) else {
                 close(fd)
                 isComplete = false
@@ -380,13 +409,9 @@ public enum DiskUsageScanner {
             }
             defer { closedir(directory) }
             let parentFD = dirfd(directory)
-
+            lseek(parentFD, 0, SEEK_SET)
             while true {
-                if stopped || shouldStop() {
-                    stopped = true
-                    isComplete = false
-                    break
-                }
+                if checkBudget() { break }
                 errno = 0
                 guard let entry = readdir(directory) else {
                     if errno != 0 { isComplete = false }
@@ -398,7 +423,6 @@ public enum DiskUsageScanner {
                     nameTuplePtr.withMemoryRebound(to: CChar.self, capacity: namlen + 1) { cName in
                         if namlen == 1 && cName[0] == 0x2E { return }
                         if namlen == 2 && cName[0] == 0x2E && cName[1] == 0x2E { return }
-
                         count += 1
                         var info = stat()
                         guard fstatat(parentFD, cName, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
@@ -439,9 +463,17 @@ public enum DiskUsageScanner {
                     }
                 }
                 if childFDToWalk >= 0 {
-                    walkSum(childFDToWalk, depth: depth + 1, device: device)
+                    walkSumFallback(childFDToWalk, depth: depth + 1, device: device)
                 }
             }
+        }
+
+        // Fast iterative getattrlistbulk walk with at most 1 open directory FD per active path stack frame (closed before descent).
+        struct Frame {
+            let path: String
+            let depth: Int
+            let expectedDev: dev_t
+            let expectedIno: UInt64
         }
 
         var rootInfo = stat()
@@ -457,18 +489,159 @@ public enum DiskUsageScanner {
         }
         if rootInfo.st_flags & UInt32(SF_DATALESS) != 0 {
             isComplete = false
-        } else if rootIsDirectory {
-            let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            return (totalBytes, isComplete, count)
+        }
+        guard rootIsDirectory else {
+            return (totalBytes, isComplete, count)
+        }
+
+        let rootDevice = rootInfo.st_dev
+        var stack: [Frame] = [Frame(path: path, depth: 0, expectedDev: rootDevice, expectedIno: UInt64(rootInfo.st_ino))]
+
+        while let frame = stack.popLast() {
+            if isCancelled() || started.duration(to: .now) >= .seconds(budget.maxSeconds) || count >= budget.maxEntries {
+                stopped = true
+                isComplete = false
+                break
+            }
+            let fd = open(frame.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             if fd < 0 {
                 isComplete = false
-            } else {
-                var opened = stat()
-                if fstat(fd, &opened) != 0 || opened.st_ino != rootInfo.st_ino || opened.st_dev != rootInfo.st_dev {
-                    close(fd)
-                    isComplete = false
-                } else {
-                    walkSum(fd, depth: 0, device: rootInfo.st_dev)
+                continue
+            }
+            var opened = stat()
+            if fstat(fd, &opened) != 0 || opened.st_dev != frame.expectedDev || UInt64(opened.st_ino) != frame.expectedIno {
+                close(fd)
+                isComplete = false
+                continue
+            }
+
+            var pendingSubdirs: [Frame] = []
+            var fellBack = false
+
+            while true {
+                if checkBudget() { break }
+                errno = 0
+                let n = getattrlistbulk(fd, &attrList, buffer, bufferSize, UInt64(FSOPT_NOFOLLOW))
+                if n == 0 { break }
+                if n < 0 {
+                    if errno == ENOTSUP || errno == EINVAL {
+                        fellBack = true
+                        walkSumFallback(fd, depth: frame.depth, device: rootDevice)
+                    } else {
+                        isComplete = false
+                        close(fd)
+                    }
+                    break
                 }
+
+                var off = 0
+                for _ in 0..<n {
+                    if checkBudget() { break }
+                    guard off + 24 <= bufferSize else { break }
+                    let entryPtr = buffer.advanced(by: off)
+                    let length = Int(entryPtr.load(as: UInt32.self))
+                    guard length >= 24, off + length <= bufferSize else { break }
+
+                    var cur = 4
+                    let ret = entryPtr.load(fromByteOffset: cur, as: attribute_set_t.self)
+                    cur += MemoryLayout<attribute_set_t>.size
+
+                    var entryErr: UInt32 = 0
+                    if ret.commonattr & attrgroup_t(ATTR_CMN_ERROR) != 0, cur + 4 <= length {
+                        entryErr = entryPtr.load(fromByteOffset: cur, as: UInt32.self)
+                        cur += 4
+                    }
+                    var nameOffset = -1
+                    if ret.commonattr & attrgroup_t(ATTR_CMN_NAME) != 0,
+                       cur + MemoryLayout<attrreference_t>.size <= length {
+                        let ref = entryPtr.load(fromByteOffset: cur, as: attrreference_t.self)
+                        nameOffset = cur + Int(ref.attr_dataoffset)
+                        cur += MemoryLayout<attrreference_t>.size
+                    }
+                    if entryErr != 0 {
+                        count += 1
+                        isComplete = false
+                        off += length
+                        continue
+                    }
+                    var dev: dev_t = 0
+                    if ret.commonattr & attrgroup_t(ATTR_CMN_DEVID) != 0, cur + 4 <= length {
+                        dev = entryPtr.load(fromByteOffset: cur, as: dev_t.self)
+                        cur += 4
+                    }
+                    var objType: UInt32 = 0
+                    if ret.commonattr & attrgroup_t(ATTR_CMN_OBJTYPE) != 0, cur + 4 <= length {
+                        objType = entryPtr.load(fromByteOffset: cur, as: UInt32.self)
+                        cur += 4
+                    }
+                    var flags: UInt32 = 0
+                    if ret.commonattr & attrgroup_t(ATTR_CMN_FLAGS) != 0, cur + 4 <= length {
+                        flags = entryPtr.load(fromByteOffset: cur, as: UInt32.self)
+                        cur += 4
+                    }
+                    var fileID: UInt64 = 0
+                    if ret.commonattr & attrgroup_t(ATTR_CMN_FILEID) != 0, cur + 8 <= length {
+                        fileID = entryPtr.loadUnaligned(fromByteOffset: cur, as: UInt64.self)
+                        cur += 8
+                    }
+                    var linkCount: UInt32 = 1
+                    if ret.fileattr & attrgroup_t(ATTR_FILE_LINKCOUNT) != 0, cur + 4 <= length {
+                        linkCount = entryPtr.load(fromByteOffset: cur, as: UInt32.self)
+                        cur += 4
+                    }
+                    var allocSize: Int64 = 0
+                    if ret.fileattr & attrgroup_t(ATTR_FILE_ALLOCSIZE) != 0, cur + 8 <= length {
+                        allocSize = entryPtr.loadUnaligned(fromByteOffset: cur, as: Int64.self)
+                        cur += 8
+                    }
+
+                    if nameOffset >= 0, nameOffset < length {
+                        let cName = entryPtr.advanced(by: nameOffset).assumingMemoryBound(to: CChar.self)
+                        if cName[0] == 0x2E && (cName[1] == 0 || (cName[1] == 0x2E && cName[2] == 0)) {
+                            off += length
+                            continue
+                        }
+                    }
+
+                    count += 1
+                    guard dev == rootDevice else {
+                        isComplete = false
+                        off += length
+                        continue
+                    }
+
+                    let isDir = objType == VDIR.rawValue
+                    let isLink = objType == VLNK.rawValue
+                    if !isDir && !isLink {
+                        let identity = FileIdentity(device: UInt64(dev), inode: fileID)
+                        let dup = linkCount > 1 && !visited.insert(identity).inserted
+                        if !dup && allocSize > 0 {
+                            totalBytes &+= UInt64(allocSize)
+                        }
+                    }
+
+                    if flags & UInt32(SF_DATALESS) != 0 {
+                        isComplete = false
+                    } else if isDir {
+                        if frame.depth >= budget.maxDepth {
+                            isComplete = false
+                        } else if nameOffset >= 0, nameOffset < length {
+                            let cName = entryPtr.advanced(by: nameOffset).assumingMemoryBound(to: CChar.self)
+                            let name = String(cString: cName)
+                            let childPath = frame.path == "/" ? "/\(name)" : "\(frame.path)/\(name)"
+                            pendingSubdirs.append(Frame(path: childPath, depth: frame.depth + 1, expectedDev: dev, expectedIno: fileID))
+                        }
+                    }
+                    off += length
+                }
+            }
+
+            if !fellBack {
+                close(fd)
+            }
+            if !pendingSubdirs.isEmpty {
+                stack.append(contentsOf: pendingSubdirs.reversed())
             }
         }
         return (totalBytes, isComplete, count)
@@ -790,7 +963,7 @@ public enum DiskUsageScanner {
 
             let workers = max(1, options.workerCount)
             DispatchQueue.concurrentPerform(iterations: workers) { _ in
-                let bufferSize = 64 * 1024
+                let bufferSize = 256 * 1024
                 let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 8)
                 defer { buffer.deallocate() }
                 while let task = self.nextTask() {
@@ -798,9 +971,7 @@ public enum DiskUsageScanner {
                 }
             }
 
-            let finalized = buildFinalSnapshot(started: started)
-            emitFinalProgress(from: finalized)
-            return finalized
+            return buildFinalSnapshot(started: started)
         }
 
         private func nextTask() -> DirTask? {
@@ -971,9 +1142,8 @@ public enum DiskUsageScanner {
                     continue
                 }
 
-                let childPath = task.path == "/" ? "/\(item.name)" : "\(task.path)/\(item.name)"
-
                 if item.objType == VDIR.rawValue {
+                    let childPath = task.path == "/" ? "/\(item.name)" : "\(task.path)/\(item.name)"
                     if DiskUsageScanner.syntheticSkippedPaths.contains(childPath) {
                         continue
                     }
@@ -1031,6 +1201,7 @@ public enum DiskUsageScanner {
                     let isSymlink = item.objType == VLNK.rawValue
                     if item.dev != rootDevice {
                         if task.depth <= options.shallowFullRetentionDepth {
+                            let childPath = task.path == "/" ? "/\(item.name)" : "\(task.path)/\(item.name)"
                             keptFiles.append(DiskUsageNode(
                                 path: childPath, isDirectory: false, isSymbolicLink: isSymlink, isHardLinkDuplicate: false,
                                 allocatedBytes: 0, logicalBytes: 0, hardLinkBytesCountedElsewhere: 0,
@@ -1051,34 +1222,38 @@ public enum DiskUsageScanner {
                     ownLogicalDelta &+= logical
                     ownHardLinkDelta &+= hardElsewhere
 
-                    var fileIssues: Set<DiskScanIssue> = []
-                    if item.flags & UInt32(SF_DATALESS) != 0 {
-                        fileIssues.insert(.cloudPlaceholder)
-                    }
-
+                    let isCloud = (item.flags & UInt32(SF_DATALESS)) != 0
                     if task.depth <= options.shallowFullRetentionDepth ||
                         alloc >= options.minRetainedChildBytesAfterShallowDepth ||
-                        !fileIssues.isEmpty ||
+                        isCloud ||
                         isHardLinkDup {
+                        let childPath = task.path == "/" ? "/\(item.name)" : "\(task.path)/\(item.name)"
+                        var fileIssues: Set<DiskScanIssue> = []
+                        if isCloud { fileIssues.insert(.cloudPlaceholder) }
                         keptFiles.append(DiskUsageNode(
                             path: childPath, isDirectory: false, isSymbolicLink: isSymlink,
                             isHardLinkDuplicate: isHardLinkDup, allocatedBytes: alloc, logicalBytes: logical,
                             hardLinkBytesCountedElsewhere: hardElsewhere, children: [], issues: fileIssues
                         ))
                     } else if task.depth <= 4 && options.maxRetainedSmallChildrenPerDirectory > 0 {
-                        let candidate = DiskUsageNode(
-                            path: childPath, isDirectory: false, isSymbolicLink: isSymlink,
-                            isHardLinkDuplicate: false, allocatedBytes: alloc, logicalBytes: logical,
-                            hardLinkBytesCountedElsewhere: 0, children: [], issues: []
-                        )
                         if smallFileCandidates.count < options.maxRetainedSmallChildrenPerDirectory {
-                            smallFileCandidates.append(candidate)
+                            let childPath = task.path == "/" ? "/\(item.name)" : "\(task.path)/\(item.name)"
+                            smallFileCandidates.append(DiskUsageNode(
+                                path: childPath, isDirectory: false, isSymbolicLink: isSymlink,
+                                isHardLinkDuplicate: false, allocatedBytes: alloc, logicalBytes: logical,
+                                hardLinkBytesCountedElsewhere: 0, children: [], issues: []
+                            ))
                         } else if let minIdx = smallFileCandidates.indices.min(by: {
                             smallFileCandidates[$0].allocatedBytes < smallFileCandidates[$1].allocatedBytes
                         }) {
                             omittedSmall = true
-                            if candidate.allocatedBytes > smallFileCandidates[minIdx].allocatedBytes {
-                                smallFileCandidates[minIdx] = candidate
+                            if alloc > smallFileCandidates[minIdx].allocatedBytes {
+                                let childPath = task.path == "/" ? "/\(item.name)" : "\(task.path)/\(item.name)"
+                                smallFileCandidates[minIdx] = DiskUsageNode(
+                                    path: childPath, isDirectory: false, isSymbolicLink: isSymlink,
+                                    isHardLinkDuplicate: false, allocatedBytes: alloc, logicalBytes: logical,
+                                    hardLinkBytesCountedElsewhere: 0, children: [], issues: []
+                                )
                             }
                         }
                     } else {

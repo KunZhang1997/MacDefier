@@ -10,12 +10,6 @@ private final class ProcessOutputBox: @unchecked Sendable {
     var data: Data?
 }
 
-private struct ProcessRunKey: Hashable, Sendable {
-    let pid: Int32
-    let startSeconds: UInt64
-    let startMicroseconds: UInt64
-}
-
 private enum DarwinProcessInspector {
     static let machTimebase: mach_timebase_info_data_t = {
         var info = mach_timebase_info_data_t()
@@ -30,28 +24,6 @@ private enum DarwinProcessInspector {
         Double(ticks) * Double(machTimebase.numer) / Double(machTimebase.denom)
     }
 
-    static func listAllPIDs() -> [Int32] {
-        let estimated = proc_listallpids(nil, 0)
-        guard estimated > 0 else { return [] }
-        let cappedCount = min(Int(estimated) + 128, 131_072)
-        var pids = [Int32](repeating: 0, count: cappedCount)
-        let actual = pids.withUnsafeMutableBytes { rawBuffer -> Int32 in
-            let byteCap = Int32(min(rawBuffer.count, Int(Int32.max)))
-            return proc_listallpids(rawBuffer.baseAddress, byteCap)
-        }
-        guard actual > 0 else { return [] }
-        let count = min(Int(actual), pids.count)
-        var result: [Int32] = []
-        result.reserveCapacity(count)
-        for index in 0..<count {
-            let pid = pids[index]
-            if pid > 0 {
-                result.append(pid)
-            }
-        }
-        return result
-    }
-
     static func readBSDInfo(pid: Int32) -> proc_bsdinfo? {
         var info = proc_bsdinfo()
         let expected = Int32(MemoryLayout<proc_bsdinfo>.size)
@@ -61,29 +33,6 @@ private enum DarwinProcessInspector {
         return info
     }
 
-    static func readRUsage(pid: Int32) -> rusage_info_current? {
-        var usage = rusage_info_current()
-        let rc = withUnsafeMutablePointer(to: &usage) { ptr in
-            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
-                proc_pid_rusage(pid, RUSAGE_INFO_CURRENT, rebound)
-            }
-        }
-        return rc == 0 ? usage : nil
-    }
-
-    static func fallbackCommandName(from bsd: proc_bsdinfo) -> String {
-        let fullName = withUnsafeBytes(of: bsd.pbi_name) { raw -> String in
-            let prefix = raw.prefix { $0 != 0 }
-            return String(decoding: prefix, as: UTF8.self)
-        }
-        if !fullName.isEmpty { return fullName }
-        let comm = withUnsafeBytes(of: bsd.pbi_comm) { raw -> String in
-            let prefix = raw.prefix { $0 != 0 }
-            return String(decoding: prefix, as: UTF8.self)
-        }
-        return comm.isEmpty ? "pid \(bsd.pbi_pid)" : comm
-    }
-
     static func makeTopProcess(
         key: ProcessRunKey,
         fallbackName: String,
@@ -91,8 +40,7 @@ private enum DarwinProcessInspector {
     ) -> TopProcess? {
         if let identity = MonitoredProcessIdentity.read(pid: key.pid) {
             guard identity.startSeconds == key.startSeconds,
-                  identity.startMicroseconds == key.startMicroseconds,
-                  identity.isCurrent()
+                  identity.startMicroseconds == key.startMicroseconds
             else {
                 return nil
             }
@@ -129,10 +77,43 @@ private enum DarwinProcessInspector {
     }
 }
 
+public struct ProcessTelemetrySample: Equatable, Sendable {
+    public var cpuPercent: Double
+    public var cumulativeCPUSeconds: Double
+    public var diskReadBytesPerSec: Double
+    public var diskWriteBytesPerSec: Double
+    public var footprintBytes: Double
+    public var lifetimeDiskWriteBytes: UInt64
+
+    public init(
+        cpuPercent: Double,
+        cumulativeCPUSeconds: Double,
+        diskReadBytesPerSec: Double,
+        diskWriteBytesPerSec: Double,
+        footprintBytes: Double,
+        lifetimeDiskWriteBytes: UInt64 = 0
+    ) {
+        self.cpuPercent = cpuPercent
+        self.cumulativeCPUSeconds = cumulativeCPUSeconds
+        self.diskReadBytesPerSec = diskReadBytesPerSec
+        self.diskWriteBytesPerSec = diskWriteBytesPerSec
+        self.footprintBytes = footprintBytes
+        self.lifetimeDiskWriteBytes = lifetimeDiskWriteBytes
+    }
+}
+
 public final class CPUProcessSampler: Sampler<[TopProcess]> {
+    private struct ProcessRUsagePoint {
+        let cpuTicks: UInt64
+        let diskReadBytes: UInt64
+        let diskWriteBytes: UInt64
+        let footprintBytes: Double
+        let fallbackName: String
+    }
+
     private struct CPUSnapshot {
         let machTicks: UInt64
-        let ticksByProcess: [ProcessRunKey: (cpuTicks: UInt64, fallbackName: String)]
+        let ticksByProcess: [ProcessRunKey: ProcessRUsagePoint]
     }
 
     public var limit: Int
@@ -142,6 +123,7 @@ public final class CPUProcessSampler: Sampler<[TopProcess]> {
 
     private static let latestCPULock = NSLock()
     private static var latestCPUByRunID: (at: Date, map: [String: Double])?
+    private static var latestTelemetryByRunID: (at: Date, map: [String: ProcessTelemetrySample])?
 
     public static func recentPerProcessCPU(maxAge: TimeInterval = 20) -> [String: Double] {
         latestCPULock.lock()
@@ -150,6 +132,21 @@ public final class CPUProcessSampler: Sampler<[TopProcess]> {
             return [:]
         }
         return cached.map
+    }
+
+    public static func recentPerProcessTelemetrySnapshot(
+        maxAge: TimeInterval = 20
+    ) -> (sampledAt: Date, map: [String: ProcessTelemetrySample])? {
+        latestCPULock.lock()
+        defer { latestCPULock.unlock() }
+        guard let cached = latestTelemetryByRunID else { return nil }
+        let age = Date().timeIntervalSince(cached.at)
+        guard age >= 0, age <= maxAge else { return nil }
+        return (cached.at, cached.map)
+    }
+
+    public static func recentPerProcessTelemetry(maxAge: TimeInterval = 20) -> [String: ProcessTelemetrySample] {
+        recentPerProcessTelemetrySnapshot(maxAge: maxAge)?.map ?? [:]
     }
 
     /// Cold-start measurement window used only on the very first read of a sampling session
@@ -172,7 +169,7 @@ public final class CPUProcessSampler: Sampler<[TopProcess]> {
         }
         guard shouldContinueCurrentRead else { return }
 
-        guard let current = captureSnapshot() else {
+        guard let current = captureSnapshot(allowCoalesce: previousSnapshot != nil) else {
             publish(nil)
             return
         }
@@ -194,7 +191,7 @@ public final class CPUProcessSampler: Sampler<[TopProcess]> {
             _ = waiter.wait(timeout: .now() + Self.coldStartWindowSeconds)
             clearColdStartWaiter(waiter)
             guard shouldContinueCurrentRead else { return }
-            guard let second = captureSnapshot(), second.machTicks > current.machTicks else {
+            guard let second = captureSnapshot(allowCoalesce: false), second.machTicks > current.machTicks else {
                 previousSnapshot = current
                 publish(nil)
                 return
@@ -214,6 +211,9 @@ public final class CPUProcessSampler: Sampler<[TopProcess]> {
         candidates.reserveCapacity(latest.ticksByProcess.count)
         var perRunMap: [String: Double] = [:]
         perRunMap.reserveCapacity(latest.ticksByProcess.count)
+        var telemetryMap: [String: ProcessTelemetrySample] = [:]
+        telemetryMap.reserveCapacity(min(latest.ticksByProcess.count, 128))
+        let wallSeconds = wallNs / 1_000_000_000.0
         for (key, entry) in latest.ticksByProcess {
             guard let prevEntry = baseline.ticksByProcess[key],
                   entry.cpuTicks >= prevEntry.cpuTicks
@@ -224,12 +224,26 @@ public final class CPUProcessSampler: Sampler<[TopProcess]> {
             let cpuNs = DarwinProcessInspector.machTicksToNanoseconds(deltaTicks)
             let pct = max(0, (cpuNs / wallNs) * 100.0)
             if pct >= 0.05 {
-                perRunMap["\(key.pid):\(key.startSeconds):\(key.startMicroseconds)"] = pct
+                let runID = "\(key.pid):\(key.startSeconds):\(key.startMicroseconds)"
+                perRunMap[runID] = pct
+                let cumulativeSeconds = DarwinProcessInspector.machTicksToNanoseconds(entry.cpuTicks) / 1_000_000_000.0
+                let deltaRead = entry.diskReadBytes >= prevEntry.diskReadBytes ? entry.diskReadBytes - prevEntry.diskReadBytes : 0
+                let deltaWrite = entry.diskWriteBytes >= prevEntry.diskWriteBytes ? entry.diskWriteBytes - prevEntry.diskWriteBytes : 0
+                telemetryMap[runID] = ProcessTelemetrySample(
+                    cpuPercent: pct,
+                    cumulativeCPUSeconds: cumulativeSeconds,
+                    diskReadBytesPerSec: wallSeconds > 0 ? Double(deltaRead) / wallSeconds : 0,
+                    diskWriteBytesPerSec: wallSeconds > 0 ? Double(deltaWrite) / wallSeconds : 0,
+                    footprintBytes: entry.footprintBytes,
+                    lifetimeDiskWriteBytes: entry.diskWriteBytes
+                )
             }
             candidates.append((key: key, fallbackName: entry.fallbackName, usage: pct))
         }
+        let sampledNow = Date()
         Self.latestCPULock.lock()
-        Self.latestCPUByRunID = (Date(), perRunMap)
+        Self.latestCPUByRunID = (sampledNow, perRunMap)
+        Self.latestTelemetryByRunID = (sampledNow, telemetryMap)
         Self.latestCPULock.unlock()
 
         candidates.sort {
@@ -276,35 +290,34 @@ public final class CPUProcessSampler: Sampler<[TopProcess]> {
         cancelLock.unlock()
     }
 
-    private func captureSnapshot() -> CPUSnapshot? {
-        let pids = DarwinProcessInspector.listAllPIDs()
-        guard !pids.isEmpty else { return nil }
-        let machTicks = mach_absolute_time()
-        var map: [ProcessRunKey: (cpuTicks: UInt64, fallbackName: String)] = [:]
-        map.reserveCapacity(pids.count)
-
-        for pid in pids {
-            guard shouldContinueCurrentRead else { return nil }
-            guard let bsdBefore = DarwinProcessInspector.readBSDInfo(pid: pid),
-                  let usage = DarwinProcessInspector.readRUsage(pid: pid),
-                  let bsdAfter = DarwinProcessInspector.readBSDInfo(pid: pid),
-                  bsdBefore.pbi_start_tvsec == bsdAfter.pbi_start_tvsec,
-                  bsdBefore.pbi_start_tvusec == bsdAfter.pbi_start_tvusec
-            else {
-                continue
+    private func captureSnapshot(allowCoalesce: Bool) -> CPUSnapshot? {
+        let table: ProcessTableSnapshot?
+        if allowCoalesce {
+            table = ProcessTableCache.recentOrCapture(
+                maxAge: 0.25,
+                newerThanMachTicks: previousSnapshot?.machTicks
+            ) { [weak self] in
+                self?.shouldContinueCurrentRead ?? false
             }
-            let key = ProcessRunKey(
-                pid: pid,
-                startSeconds: bsdAfter.pbi_start_tvsec,
-                startMicroseconds: bsdAfter.pbi_start_tvusec
-            )
-            let totalTicks = usage.ri_user_time &+ usage.ri_system_time
-            map[key] = (
-                cpuTicks: totalTicks,
-                fallbackName: DarwinProcessInspector.fallbackCommandName(from: bsdAfter)
+        } else {
+            table = ProcessTableCache.captureFresh { [weak self] in
+                self?.shouldContinueCurrentRead ?? false
+            }
+        }
+        guard let table else { return nil }
+        var map: [ProcessRunKey: ProcessRUsagePoint] = [:]
+        map.reserveCapacity(table.readableRUsageCount)
+
+        for entry in table.entries where entry.hasRUsage {
+            map[entry.runKey] = ProcessRUsagePoint(
+                cpuTicks: entry.cpuTicks,
+                diskReadBytes: entry.diskReadBytes,
+                diskWriteBytes: entry.diskWriteBytes,
+                footprintBytes: entry.footprintBytes,
+                fallbackName: entry.fallbackName
             )
         }
-        return CPUSnapshot(machTicks: machTicks, ticksByProcess: map)
+        return CPUSnapshot(machTicks: table.machTicks, ticksByProcess: map)
     }
 }
 
@@ -323,34 +336,20 @@ public final class RAMProcessSampler: Sampler<[TopProcess]> {
         }
         guard shouldContinueCurrentRead else { return }
 
-        let pids = DarwinProcessInspector.listAllPIDs()
-        guard !pids.isEmpty else {
+        guard let table = ProcessTableCache.recentOrCapture(maxAge: 1.5, shouldContinue: { [weak self] in
+            self?.shouldContinueCurrentRead ?? false
+        }) else {
             publish(nil)
             return
         }
 
         var candidates: [(key: ProcessRunKey, fallbackName: String, usage: Double)] = []
-        candidates.reserveCapacity(pids.count)
-
-        for pid in pids {
-            guard shouldContinueCurrentRead else { return }
-            guard let bsdBefore = DarwinProcessInspector.readBSDInfo(pid: pid),
-                  let usage = DarwinProcessInspector.readRUsage(pid: pid),
-                  let bsdAfter = DarwinProcessInspector.readBSDInfo(pid: pid),
-                  bsdBefore.pbi_start_tvsec == bsdAfter.pbi_start_tvsec,
-                  bsdBefore.pbi_start_tvusec == bsdAfter.pbi_start_tvusec
-            else {
-                continue
-            }
-            let key = ProcessRunKey(
-                pid: pid,
-                startSeconds: bsdAfter.pbi_start_tvsec,
-                startMicroseconds: bsdAfter.pbi_start_tvusec
-            )
+        candidates.reserveCapacity(table.readableRUsageCount)
+        for entry in table.entries where entry.hasRUsage {
             candidates.append((
-                key: key,
-                fallbackName: DarwinProcessInspector.fallbackCommandName(from: bsdAfter),
-                usage: Double(usage.ri_phys_footprint)
+                key: entry.runKey,
+                fallbackName: entry.fallbackName,
+                usage: entry.footprintBytes
             ))
         }
 

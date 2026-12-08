@@ -5,6 +5,9 @@ import DiskArbitration
 import Foundation
 
 public final class DiskCapacitySampler: Sampler<[DiskVolume]> {
+    private lazy var daSession: DASession? = DASessionCreate(kCFAllocatorDefault)
+    private var cachedIdentities: [String: Identity] = [:]
+
     public override func read() {
         let keys: Set<URLResourceKey> = [
             .volumeNameKey,
@@ -25,9 +28,10 @@ public final class DiskCapacitySampler: Sampler<[DiskVolume]> {
             return
         }
 
-        let session = DASessionCreate(kCFAllocatorDefault)
+        let session = daSession
         var volumes: [DiskVolume] = []
         var seenPaths = Set<String>()
+        var seenCacheKeys = Set<String>()
 
         for url in urls {
             let components = url.pathComponents
@@ -47,7 +51,19 @@ public final class DiskCapacitySampler: Sampler<[DiskVolume]> {
             guard let free = Self.validFreeCapacity(total: total, important: freeImportant, basic: freeBasic) else { continue }
             let name = values.volumeName ?? (isRoot ? "Macintosh HD" : url.lastPathComponent)
 
-            let identity = classify(url: url, values: values, session: session)
+            let cacheKey = "\(path)|\(name)|\(Int64(total))"
+            seenCacheKeys.insert(cacheKey)
+            let identity: Identity
+            if let cached = cachedIdentities[cacheKey] {
+                identity = cached
+            } else {
+                let resolved = classify(url: url, values: values, session: session)
+                // Only cache identities with a resolved BSD device name (avoids pinning transient DA probe misses).
+                if !resolved.bsd.isEmpty {
+                    cachedIdentities[cacheKey] = resolved
+                }
+                identity = resolved
+            }
 
             volumes.append(DiskVolume(
                 name: name,
@@ -59,6 +75,10 @@ public final class DiskCapacitySampler: Sampler<[DiskVolume]> {
                 kind: identity.kind,
                 protocolName: identity.protocolName
             ))
+        }
+
+        if cachedIdentities.count > seenCacheKeys.count {
+            cachedIdentities = cachedIdentities.filter { seenCacheKeys.contains($0.key) }
         }
 
         // System → internal → external → other → images → network; then by usage

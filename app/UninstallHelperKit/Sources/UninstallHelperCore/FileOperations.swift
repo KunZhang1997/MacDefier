@@ -124,7 +124,120 @@ enum FileOperations {
             directory = try openChildDirectory(directory.fd, name: name)
             try requireOwnerAndPermissions(directory.fd, owner: context.stagingOwner, exactPrivate: true, rejectAllowACL: true)
         }
+        pruneOldCompletedTransactions(in: directory.fd, owner: context.stagingOwner, maxAgeSeconds: 7 * 86_400)
         return directory
+    }
+
+    /// Opportunistically removes finished (`moved`/`rejected`/`recovered_original`) empty staging
+    /// directories older than `maxAgeSeconds` so root staging doesn't accumulate forever.
+    /// Never removes `retained_staging`, `committed_unknown`, or directories containing any file
+    /// other than `journal.json`.
+    private static func pruneOldCompletedTransactions(in stagingFD: Int32, owner: UInt32, maxAgeSeconds: TimeInterval) {
+        let dupFD = fcntl(stagingFD, F_DUPFD_CLOEXEC, 0)
+        guard dupFD >= 0, let dir = fdopendir(dupFD) else {
+            if dupFD >= 0 { close(dupFD) }
+            return
+        }
+        defer { closedir(dir) }
+        let cutoff = time(nil) - Int(maxAgeSeconds)
+        let terminalStates: Set<String> = ["moved", "rejected", "recovered_original"]
+        struct MinimalJournal: Decodable { let state: String }
+        var prunedAny = false
+
+        while let ent = readdir(dir) {
+            var nameBuf = ent.pointee.d_name
+            let name = withUnsafePointer(to: &nameBuf) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
+            }
+            guard UUID(uuidString: name) != nil else { continue }
+            var st = stat()
+            guard fstatat(stagingFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
+                  (st.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
+                  st.st_uid == owner,
+                  st.st_mtimespec.tv_sec < cutoff
+            else { continue }
+
+            let txFD = openat(stagingFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard txFD >= 0 else { continue }
+            var openedSt = stat()
+            guard fstat(txFD, &openedSt) == 0,
+                  openedSt.st_dev == st.st_dev,
+                  openedSt.st_ino == st.st_ino,
+                  openedSt.st_uid == owner else {
+                close(txFD)
+                continue
+            }
+
+            // Enumerate txFD first: ONLY prune if the sole entry inside is `journal.json`.
+            // This guarantees we never orphan a directory by unlinking journal.json when extra files exist.
+            let txDup = fcntl(txFD, F_DUPFD_CLOEXEC, 0)
+            guard txDup >= 0, let txDir = fdopendir(txDup) else {
+                if txDup >= 0 { close(txDup) }
+                close(txFD)
+                continue
+            }
+            var onlyJournal = false
+            var unexpectedEntry = false
+            while let child = readdir(txDir) {
+                var cNameBuf = child.pointee.d_name
+                let cName = withUnsafePointer(to: &cNameBuf) {
+                    $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
+                }
+                if cName == "." || cName == ".." { continue }
+                if cName == "journal.json" {
+                    onlyJournal = true
+                } else {
+                    unexpectedEntry = true
+                    break
+                }
+            }
+            closedir(txDir)
+            guard onlyJournal && !unexpectedEntry else {
+                close(txFD)
+                continue
+            }
+
+            let jFD = openat(txFD, "journal.json", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard jFD >= 0 else { close(txFD); continue }
+            var jStat = stat()
+            var canPrune = false
+            if fstat(jFD, &jStat) == 0,
+               (jStat.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+               jStat.st_size > 0, jStat.st_size <= 65_536 {
+                let targetSize = Int(jStat.st_size)
+                var data = [UInt8](repeating: 0, count: targetSize)
+                var offset = 0
+                while offset < targetSize {
+                    let n = data.withUnsafeMutableBytes {
+                        read(jFD, $0.baseAddress!.advanced(by: offset), targetSize - offset)
+                    }
+                    if n < 0, errno == EINTR { continue }
+                    if n <= 0 { break }
+                    offset += n
+                }
+                if offset == targetSize,
+                   let parsed = try? JSONDecoder().decode(MinimalJournal.self, from: Data(data)),
+                   terminalStates.contains(parsed.state) {
+                    canPrune = true
+                }
+            }
+            close(jFD)
+            if canPrune {
+                if unlinkat(txFD, "journal.json", 0) == 0 {
+                    close(txFD)
+                    if unlinkat(stagingFD, name, AT_REMOVEDIR) == 0 {
+                        prunedAny = true
+                    }
+                } else {
+                    close(txFD)
+                }
+            } else {
+                close(txFD)
+            }
+        }
+        if prunedAny {
+            _ = fsync(stagingFD)
+        }
     }
 
     static func validateApplication(at parent: Int32, name: String) throws {

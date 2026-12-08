@@ -492,6 +492,183 @@ enum DiskMapPalette {
     }
 }
 
+/// Flat precomputed treemap layout cache. Recomputed only when entries or viewport size changes,
+/// never on mouse hover or selection changes.
+private struct TreemapGeometryCache {
+    struct PlacedTile {
+        let entry: DiskMapEntry
+        let rect: CGRect
+        let headerRect: CGRect?
+        let radius: CGFloat
+        let isGroup: Bool
+        let previewRects: [CGRect]
+    }
+
+    let signature: Int
+    let size: CGSize
+    /// Paint order: parent containers before nested children.
+    let tiles: [PlacedTile]
+    /// Hit-test order: deepest leaves/headers first.
+    let hitOrder: [PlacedTile]
+    let tileByID: [String: PlacedTile]
+
+    static let empty = TreemapGeometryCache(signature: 0, size: .zero, tiles: [], hitOrder: [], tileByID: [:])
+
+    static func computeSignature(entries: [DiskMapEntry], parentBytes: UInt64) -> Int {
+        var hasher = Hasher()
+        hasher.combine(parentBytes)
+        func combineLevel(_ list: [DiskMapEntry]) {
+            hasher.combine(list.count)
+            for e in list {
+                hasher.combine(e.id)
+                hasher.combine(e.weight.bitPattern)
+                hasher.combine(e.title)
+                hasher.combine(e.sizeLabel)
+                hasher.combine(e.isPartial)
+                hasher.combine(e.hueIndex)
+                hasher.combine(e.usesNeutralWrapperFrame)
+                hasher.combine(e.preview.count)
+                if !e.childrenEntries.isEmpty {
+                    combineLevel(e.childrenEntries)
+                }
+            }
+        }
+        combineLevel(entries)
+        return hasher.finalize()
+    }
+
+    static func build(
+        entries: [DiskMapEntry],
+        parentBytes: UInt64,
+        size: CGSize,
+        precomputedSignature: Int? = nil
+    ) -> TreemapGeometryCache {
+        guard size.width > 1, size.height > 1, !entries.isEmpty else {
+            return .empty
+        }
+        let sig = precomputedSignature ?? computeSignature(entries: entries, parentBytes: parentBytes)
+        var placed: [PlacedTile] = []
+        placed.reserveCapacity(entries.count * 3)
+
+        func layoutLevel(_ items: [DiskMapEntry], in rect: CGRect) {
+            guard rect.width > 1, rect.height > 1, !items.isEmpty else { return }
+            let rawTiles = DiskTreemapLayout.layout(
+                items.map { DiskTreemapItem(id: $0.id, weight: $0.weight) },
+                in: rect
+            )
+            var byID: [String: DiskMapEntry] = [:]
+            byID.reserveCapacity(items.count)
+            for item in items { byID[item.id] = item }
+
+            for raw in rawTiles {
+                guard let entry = byID[raw.id] else { continue }
+                let gap: CGFloat = entry.depth == 0 ? 3.0 : (entry.depth == 1 ? 2.4 : 2.0)
+                let usableW = max(0, raw.frame.width - gap)
+                let usableH = max(0, raw.frame.height - gap)
+                guard usableW > 0.5, usableH > 0.5 else { continue }
+                let tileRect = CGRect(
+                    x: raw.frame.midX - usableW / 2,
+                    y: raw.frame.midY - usableH / 2,
+                    width: usableW,
+                    height: usableH
+                )
+                let canSubdivide: Bool = {
+                    guard !entry.childrenEntries.isEmpty else { return false }
+                    switch entry.depth {
+                    case 0: return usableW >= 116 && usableH >= 80
+                    case 1: return usableW >= 138 && usableH >= 90
+                    case 2: return usableW >= 164 && usableH >= 102
+                    default: return false
+                    }
+                }()
+
+                if canSubdivide {
+                    let headerH: CGFloat = entry.depth == 0 ? 23 : (entry.depth == 1 ? 19.5 : 18)
+                    let pad: CGFloat = entry.depth == 0 ? 3.5 : (entry.depth == 1 ? 2.5 : 2.0)
+                    let radius: CGFloat = entry.depth == 0 ? 8 : (entry.depth == 1 ? 6 : 5)
+                    let headerRect = CGRect(x: tileRect.minX, y: tileRect.minY, width: usableW, height: headerH)
+                    placed.append(PlacedTile(
+                        entry: entry,
+                        rect: tileRect,
+                        headerRect: headerRect,
+                        radius: radius,
+                        isGroup: true,
+                        previewRects: []
+                    ))
+                    let childRect = CGRect(
+                        x: tileRect.minX + pad,
+                        y: tileRect.minY + headerH,
+                        width: max(0, usableW - pad * 2),
+                        height: max(0, usableH - headerH - pad)
+                    )
+                    if childRect.width > 4, childRect.height > 4 {
+                        layoutLevel(entry.childrenEntries, in: childRect)
+                    }
+                } else {
+                    let radius: CGFloat = entry.depth == 0 ? 7 : 4.5
+                    var previewRects: [CGRect] = []
+                    if usableW >= 102 && usableH > 136 && entry.preview.count > 1 {
+                        let pBounds = CGRect(
+                            x: tileRect.minX + 8,
+                            y: tileRect.minY + 58,
+                            width: max(0, usableW - 16),
+                            height: max(0, usableH - 66)
+                        )
+                        if pBounds.width > 4, pBounds.height > 4 {
+                            previewRects = DiskTreemapLayout.layout(entry.preview, in: pBounds)
+                                .map { $0.frame.insetBy(dx: 1, dy: 1) }
+                                .filter { $0.width > 0.5 && $0.height > 0.5 }
+                        }
+                    }
+                    placed.append(PlacedTile(
+                        entry: entry,
+                        rect: tileRect,
+                        headerRect: nil,
+                        radius: radius,
+                        isGroup: false,
+                        previewRects: previewRects
+                    ))
+                }
+            }
+        }
+
+        layoutLevel(entries, in: CGRect(origin: .zero, size: size))
+        var byID: [String: PlacedTile] = [:]
+        byID.reserveCapacity(placed.count)
+        for t in placed { byID[t.entry.id] = t }
+        return TreemapGeometryCache(
+            signature: sig,
+            size: size,
+            tiles: placed,
+            hitOrder: placed.reversed(),
+            tileByID: byID
+        )
+    }
+
+    func hitTest(at point: CGPoint) -> PlacedTile? {
+        for tile in hitOrder {
+            if tile.isGroup {
+                if let header = tile.headerRect, header.contains(point) {
+                    return tile
+                }
+            } else if tile.rect.contains(point) {
+                return tile
+            }
+        }
+        // Fallback: clicking padding inside a group container selects the group itself
+        for tile in hitOrder where tile.isGroup && tile.rect.contains(point) {
+            return tile
+        }
+        return nil
+    }
+}
+
+/// Non-observable box holding the latest computed treemap layout so viewport/entry changes
+/// build the layout once without redundant double-builds or SwiftUI state-mutation warnings.
+private final class TreemapCacheBox {
+    var cache: TreemapGeometryCache = .empty
+}
+
 struct DiskTreemapView: View {
     let entries: [DiskMapEntry]
     let parentBytes: UInt64
@@ -503,199 +680,122 @@ struct DiskTreemapView: View {
     var quickLook: ((DiskUsageNode) -> Void)? = nil
     var openDirectNode: ((DiskUsageNode) -> Void)? = nil
     @Environment(\.colorSchemeContrast) private var contrast
+    @AppStorage(AppLanguage.storageKey) private var appLanguageRaw = AppLanguage.systemPreferred.rawValue
+
+    @State private var cacheBox = TreemapCacheBox()
+    @State private var lastHoveredID: String?
+    @State private var contextMenuTargetID: String?
 
     var body: some View {
-        GeometryReader { proxy in
-            renderEntries(entries, in: CGRect(origin: .zero, size: proxy.size))
+        let sig = TreemapGeometryCache.computeSignature(entries: entries, parentBytes: parentBytes)
+        return GeometryReader { proxy in
+            let viewport = proxy.size
+            let activeCache = resolvedCache(for: viewport, signature: sig)
+            ZStack(alignment: .topLeading) {
+                // Static geometry Canvas: redrawn ONLY when layout/contrast/language changes, NOT on hover!
+                TreemapBaseCanvas(
+                    signature: sig,
+                    viewport: viewport,
+                    tiles: activeCache.tiles,
+                    parentBytes: parentBytes,
+                    highContrast: contrast == .increased,
+                    languageRaw: appLanguageRaw
+                )
+                .equatable()
+                .allowsHitTesting(false)
+
+                // Ultra-lightweight highlight overlay: draws at most 2 stroked rects on hover/selection.
+                Canvas { context, _ in
+                    var highlightIDs: [String] = []
+                    if let selectedID { highlightIDs.append(selectedID) }
+                    if let hoveredID, hoveredID != selectedID { highlightIDs.append(hoveredID) }
+                    for id in highlightIDs {
+                        guard let tile = activeCache.tileByID[id] else { continue }
+                        let tileClip = Path(roundedRect: tile.rect, cornerRadius: tile.radius)
+                        if tile.isGroup, let header = tile.headerRect {
+                            var headerCtx = context
+                            headerCtx.clip(to: tileClip)
+                            headerCtx.fill(Path(header), with: .color(.white.opacity(0.12)))
+                        }
+                        let borderPath = Path(roundedRect: tile.rect.insetBy(dx: 1, dy: 1), cornerRadius: max(1, tile.radius - 0.5))
+                        context.stroke(borderPath, with: .color(.white), lineWidth: 2.0)
+                    }
+                }
+                .allowsHitTesting(false)
+
+                TreemapRightClickCapture { pt in
+                    let hitID = cacheBox.cache.hitTest(at: pt)?.entry.id
+                    contextMenuTargetID = hitID
+                    if hitID != lastHoveredID {
+                        if let old = lastHoveredID { hover(old, false) }
+                        lastHoveredID = hitID
+                        if let hitID { hover(hitID, true) }
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+            .onContinuousHover(coordinateSpace: .local) { phase in
+                switch phase {
+                case .active(let pt):
+                    let nextID = activeCache.hitTest(at: pt)?.entry.id
+                    if nextID != lastHoveredID {
+                        if let old = lastHoveredID { hover(old, false) }
+                        lastHoveredID = nextID
+                        if let nextID { hover(nextID, true) }
+                    }
+                case .ended:
+                    if let old = lastHoveredID {
+                        hover(old, false)
+                        lastHoveredID = nil
+                    }
+                }
+            }
+            .onTapGesture(coordinateSpace: .local) { pt in
+                if let hit = activeCache.hitTest(at: pt) {
+                    activate(hit.entry)
+                }
+            }
+            .contextMenu {
+                if let id = contextMenuTargetID ?? hoveredID ?? selectedID, let tile = activeCache.tileByID[id] {
+                    entryContextMenu(tile.entry)
+                }
+            }
+            .help((hoveredID.flatMap { activeCache.tileByID[$0]?.entry }).map { tooltipText(for: $0) } ?? "")
+            .onChange(of: hoveredID) { _, newValue in
+                if newValue == nil {
+                    lastHoveredID = nil
+                }
+            }
+            .onChange(of: sig) { _, _ in
+                lastHoveredID = nil
+                contextMenuTargetID = nil
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityChildren {
+                ForEach(activeCache.tiles.prefix(64), id: \.entry.id) { tile in
+                    Button(tile.entry.title) {
+                        activate(tile.entry)
+                    }
+                    .accessibilityLabel("\(tile.entry.title), \(tile.entry.sizeLabel), \(DiskMapFormat.percent(tile.entry.weight, total: parentBytes))")
+                }
+            }
         }
         .accessibilityIdentifier("diskmap.treemap")
     }
 
-    private func renderEntries(_ items: [DiskMapEntry], in rect: CGRect) -> some View {
-        let tiles = DiskTreemapLayout.layout(
-            items.map { DiskTreemapItem(id: $0.id, weight: $0.weight) },
-            in: rect
+    private func resolvedCache(for size: CGSize, signature: Int) -> TreemapGeometryCache {
+        if cacheBox.cache.signature == signature && cacheBox.cache.size == size {
+            return cacheBox.cache
+        }
+        let built = TreemapGeometryCache.build(
+            entries: entries,
+            parentBytes: parentBytes,
+            size: size,
+            precomputedSignature: signature
         )
-        let byID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
-        return ZStack(alignment: .topLeading) {
-            ForEach(tiles) { tile in
-                if let entry = byID[tile.id] {
-                    entryRegion(entry, frame: tile.frame)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func entryRegion(_ entry: DiskMapEntry, frame: CGRect) -> some View {
-        let gap: CGFloat = entry.depth == 0 ? 3.0 : (entry.depth == 1 ? 2.4 : 2.0)
-        let usableWidth = max(0, frame.width - gap)
-        let usableHeight = max(0, frame.height - gap)
-        let canSubdivide: Bool = {
-            guard !entry.childrenEntries.isEmpty else { return false }
-            switch entry.depth {
-            case 0: return usableWidth >= 116 && usableHeight >= 80
-            case 1: return usableWidth >= 138 && usableHeight >= 90
-            case 2: return usableWidth >= 164 && usableHeight >= 102
-            default: return false
-            }
-        }()
-
-        if canSubdivide {
-            groupContainer(entry, usableWidth: usableWidth, usableHeight: usableHeight)
-                .frame(width: usableWidth, height: usableHeight)
-                .position(x: frame.midX, y: frame.midY)
-        } else {
-            leafTileButton(entry, usableWidth: usableWidth, usableHeight: usableHeight)
-                .frame(width: usableWidth, height: usableHeight)
-                .position(x: frame.midX, y: frame.midY)
-        }
-    }
-
-    private func groupContainer(_ entry: DiskMapEntry, usableWidth: CGFloat, usableHeight: CGFloat) -> some View {
-        let headerHeight: CGFloat = entry.depth == 0 ? 23 : (entry.depth == 1 ? 19.5 : 18)
-        let pad: CGFloat = entry.depth == 0 ? 3.5 : (entry.depth == 1 ? 2.5 : 2.0)
-        let radius: CGFloat = entry.depth == 0 ? 8 : (entry.depth == 1 ? 6 : 5)
-        let emphasized = hoveredID == entry.id || selectedID == entry.id
-        let childCanvasSize = CGSize(
-            width: max(0, usableWidth - pad * 2),
-            height: max(0, usableHeight - headerHeight - pad)
-        )
-
-        return ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .fill(DiskMapPalette.containerFill(for: entry))
-
-            Button { activate(entry) } label: {
-                HStack(spacing: 4.5) {
-                    Image(systemName: entry.symbol)
-                        .font(.system(size: entry.depth == 0 ? 10 : 9, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.84))
-                    Text(entry.title)
-                        .font(.system(size: entry.depth == 0 ? 11.5 : 10.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer(minLength: 4)
-                    if usableWidth >= 136 {
-                        Text(headerMetricLabel(for: entry, width: usableWidth))
-                            .font(.system(size: entry.depth == 0 ? 10.5 : 9.5, weight: .medium).monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.86))
-                            .lineLimit(1)
-                    }
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.68))
-                }
-                .padding(.horizontal, entry.depth == 0 ? 7.5 : 5.5)
-                .frame(width: usableWidth, height: headerHeight, alignment: .leading)
-                .background(emphasized ? Color.white.opacity(0.12) : Color.clear)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(DiskTileButtonStyle())
-            .onHover { hover(entry.id, $0) }
-            .help(tooltipText(for: entry))
-            .accessibilityLabel(entry.title)
-            .accessibilityValue(entry.sizeLabel)
-            .contextMenu { entryContextMenu(entry) }
-
-            if childCanvasSize.width > 4, childCanvasSize.height > 4 {
-                AnyView(renderEntries(entry.childrenEntries, in: CGRect(origin: .zero, size: childCanvasSize)))
-                    .frame(width: childCanvasSize.width, height: childCanvasSize.height)
-                    .offset(x: pad, y: headerHeight)
-            }
-
-            RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .strokeBorder(
-                    emphasized ? Color.white : Color.white.opacity(contrast == .increased ? 0.8 : (entry.depth == 0 ? 0.20 : 0.14)),
-                    lineWidth: emphasized ? 2.0 : 0.9
-                )
-                .allowsHitTesting(false)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-    }
-
-    private func headerMetricLabel(for entry: DiskMapEntry, width: CGFloat) -> String {
-        if entry.depth == 0, !entry.isPartial, width >= 220 {
-            return "\(entry.sizeLabel) · \(DiskMapFormat.percent(entry.weight, total: parentBytes))"
-        }
-        return entry.sizeLabel
-    }
-
-    private func leafTileButton(_ entry: DiskMapEntry, usableWidth: CGFloat, usableHeight: CGFloat) -> some View {
-        let large = usableWidth >= 102 && usableHeight >= 70
-        let medium = usableWidth >= 52 && usableHeight >= 34
-        let compact = usableWidth >= 32 && usableHeight >= 18
-        let radius: CGFloat = entry.depth == 0 ? 7 : 4.5
-        let emphasized = hoveredID == entry.id || selectedID == entry.id
-        let tileColor = DiskMapPalette.leafFill(for: entry)
-
-        return Button { activate(entry) } label: {
-            ZStack(alignment: .topLeading) {
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .fill(tileColor)
-
-                if large && usableHeight > 136 && entry.preview.count > 1 {
-                    nestedPreview(entry, in: CGSize(width: max(0, usableWidth - 18), height: max(0, usableHeight - 68)))
-                        .padding(.horizontal, 8).padding(.top, 58).padding(.bottom, 8)
-                        .accessibilityHidden(true)
-                }
-
-                if medium {
-                    VStack(alignment: .leading, spacing: large ? 3.5 : 1.5) {
-                        HStack(alignment: .top, spacing: 4) {
-                            if large {
-                                Image(systemName: entry.symbol)
-                                    .font(.system(size: 10.5, weight: .semibold))
-                            }
-                            Text(entry.title)
-                                .font(.system(size: large ? 12 : 10.5, weight: large ? .semibold : .medium))
-                                .lineLimit(large ? 2 : 1)
-                                .truncationMode(.middle)
-                            if large && entry.effectiveNode?.isDirectory == true {
-                                Spacer(minLength: 0)
-                                Image(systemName: "chevron.right")
-                                    .font(.caption2.weight(.bold))
-                            }
-                        }
-                        Text(entry.sizeLabel)
-                            .font(.system(size: large ? 11 : 9.5).monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.90))
-                            .lineLimit(1)
-                        if large && usableHeight > 104 && entry.preview.count < 2 && !entry.isPartial && entry.depth == 0 {
-                            Spacer(minLength: 2)
-                            Text(DiskMapFormat.percent(entry.weight, total: parentBytes))
-                                .font(.title3.weight(.semibold).monospacedDigit())
-                        }
-                    }
-                    .foregroundStyle(.white)
-                    .padding(large ? 8.5 : 4.5)
-                } else if compact {
-                    Text(entry.title)
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.94))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .padding(.horizontal, 3.5)
-                        .padding(.vertical, 2)
-                }
-
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(
-                        emphasized ? Color.white : Color.white.opacity(contrast == .increased ? 0.8 : 0.13),
-                        lineWidth: emphasized ? 2.0 : 0.75
-                    )
-            }
-            .clipped()
-            .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-        }
-        .buttonStyle(DiskTileButtonStyle())
-        .onHover { hover(entry.id, $0) }
-        .help(tooltipText(for: entry))
-        .accessibilityLabel(entry.title)
-        .accessibilityValue(entry.sizeLabel + (entry.isPartial ? "" : ", " + DiskMapFormat.percent(entry.weight, total: parentBytes)))
-        .accessibilityHint(L10n.t((entry.isMetadata || entry.isSystemUnaccounted) ? "diskmap.about" : (entry.effectiveNode == nil ? "diskmap.list_mode" : (entry.effectiveNode?.isDirectory == true ? "diskmap.hint.folder" : "diskmap.hint.item"))))
-        .contextMenu { entryContextMenu(entry) }
+        cacheBox.cache = built
+        return built
     }
 
     private func tooltipText(for entry: DiskMapEntry) -> String {
@@ -722,8 +822,12 @@ struct DiskTreemapView: View {
                     Button(L10n.t("diskmap.open_parent_folder", outer.name)) { openDirectNode(outer) }
                 }
             }
-            if let quickLook, !target.isDirectory, FileManager.default.fileExists(atPath: target.path) {
-                Button(L10n.t("context.quick_look")) { quickLook(target) }
+            if let quickLook, !target.isDirectory {
+                Button(L10n.t("context.quick_look")) {
+                    if FileManager.default.fileExists(atPath: target.path) {
+                        quickLook(target)
+                    }
+                }
             }
             Button(L10n.t("diskmap.reveal")) { reveal(target) }
             Divider()
@@ -737,24 +841,251 @@ struct DiskTreemapView: View {
             Button(L10n.t("diskmap.list_mode")) { activate(entry) }
         }
     }
+}
 
-    private func nestedPreview(_ entry: DiskMapEntry, in size: CGSize) -> some View {
-        let tiles = DiskTreemapLayout.layout(entry.preview, in: CGRect(origin: .zero, size: size))
-        return Canvas { context, _ in
-            for (index, tile) in tiles.enumerated() {
-                let rect = tile.frame.insetBy(dx: 1, dy: 1)
-                guard rect.width > 0, rect.height > 0 else { continue }
-                let path = Path(roundedRect: rect, cornerRadius: 3)
-                context.fill(path, with: .color(.white.opacity(index.isMultiple(of: 2) ? 0.12 : 0.20)))
-                context.stroke(path, with: .color(.white.opacity(0.22)), lineWidth: 0.5)
+/// Captures right-click / Ctrl-click coordinates in treemap top-left space BEFORE SwiftUI builds
+/// `.contextMenu`, ensuring context menus always target the exact tile under the pointer.
+private struct TreemapRightClickCapture: NSViewRepresentable {
+    var onContextClick: (CGPoint) -> Void
+
+    func makeNSView(context: Context) -> CaptureView {
+        let view = CaptureView()
+        view.onContextClick = onContextClick
+        return view
+    }
+
+    func updateNSView(_ nsView: CaptureView, context: Context) {
+        nsView.onContextClick = onContextClick
+    }
+
+    static func dismantleNSView(_ nsView: CaptureView, coordinator: ()) {
+        nsView.removeMonitor()
+    }
+
+    final class CaptureView: NSView {
+        var onContextClick: ((CGPoint) -> Void)?
+        private var monitor: Any?
+
+        override var isFlipped: Bool { true }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil {
+                installMonitorIfNeeded()
+            } else {
+                removeMonitor()
             }
         }
-        .allowsHitTesting(false)
+
+        deinit {
+            removeMonitor()
+        }
+
+        private func installMonitorIfNeeded() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .leftMouseDown]) { [weak self] event in
+                guard let self, let win = self.window, event.window === win else { return event }
+                let isContextClick = event.type == .rightMouseDown
+                    || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
+                guard isContextClick else { return event }
+                let local = self.convert(event.locationInWindow, from: nil)
+                if self.bounds.contains(local) {
+                    self.onContextClick?(local)
+                }
+                return event
+            }
+        }
+
+        func removeMonitor() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
     }
 }
 
-private struct DiskTileButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.opacity(configuration.isPressed ? 0.84 : 1)
+/// Equatable static base layer so hovering/selecting tiles never triggers a full Canvas repaint.
+private struct TreemapBaseCanvas: View, Equatable {
+    let signature: Int
+    let viewport: CGSize
+    let tiles: [TreemapGeometryCache.PlacedTile]
+    let parentBytes: UInt64
+    let highContrast: Bool
+    let languageRaw: String
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.signature == rhs.signature
+            && lhs.viewport == rhs.viewport
+            && lhs.parentBytes == rhs.parentBytes
+            && lhs.highContrast == rhs.highContrast
+            && lhs.languageRaw == rhs.languageRaw
+    }
+
+    var body: some View {
+        Canvas(opaque: false, rendersAsynchronously: false) { context, _ in
+            for tile in tiles {
+                let entry = tile.entry
+                let rect = tile.rect
+                let rounded = Path(roundedRect: rect, cornerRadius: tile.radius)
+
+                if tile.isGroup {
+                    context.fill(rounded, with: .color(DiskMapPalette.containerFill(for: entry)))
+                    drawGroupHeader(in: context, tile: tile)
+                    let borderOpacity = highContrast ? 0.8 : (entry.depth == 0 ? 0.20 : 0.14)
+                    context.stroke(
+                        Path(roundedRect: rect.insetBy(dx: 0.45, dy: 0.45), cornerRadius: tile.radius),
+                        with: .color(.white.opacity(borderOpacity)),
+                        lineWidth: 0.9
+                    )
+                } else {
+                    context.fill(rounded, with: .color(DiskMapPalette.leafFill(for: entry)))
+                    drawLeafContents(in: context, tile: tile)
+                    let borderOpacity = highContrast ? 0.8 : 0.13
+                    context.stroke(
+                        Path(roundedRect: rect.insetBy(dx: 0.375, dy: 0.375), cornerRadius: tile.radius),
+                        with: .color(.white.opacity(borderOpacity)),
+                        lineWidth: 0.75
+                    )
+                }
+            }
+        }
+    }
+
+    private func drawGroupHeader(in context: GraphicsContext, tile: TreemapGeometryCache.PlacedTile) {
+        guard let header = tile.headerRect else { return }
+        let entry = tile.entry
+        var clipped = context
+        clipped.clip(to: Path(header))
+
+        let padX: CGFloat = entry.depth == 0 ? 7.5 : 5.5
+        let iconSize: CGFloat = entry.depth == 0 ? 10 : 9
+        let midY = header.midY
+
+        var sym = clipped.resolve(Image(systemName: entry.symbol))
+        sym.shading = .color(.white.opacity(0.84))
+        clipped.draw(sym, in: CGRect(x: header.minX + padX, y: midY - iconSize / 2, width: iconSize * 1.15, height: iconSize))
+
+        var rightCursor = header.maxX - padX
+        var chev = clipped.resolve(Image(systemName: "chevron.right"))
+        chev.shading = .color(.white.opacity(0.68))
+        let chevW: CGFloat = 6.5
+        let chevH: CGFloat = 8.5
+        clipped.draw(chev, in: CGRect(x: rightCursor - chevW, y: midY - chevH / 2, width: chevW, height: chevH))
+        rightCursor -= (chevW + 5)
+
+        if header.width >= 136 {
+            let metric: String = (entry.depth == 0 && !entry.isPartial && header.width >= 220)
+                ? "\(entry.sizeLabel) · \(DiskMapFormat.percent(entry.weight, total: parentBytes))"
+                : entry.sizeLabel
+            let resolvedMetric = clipped.resolve(
+                Text(metric)
+                    .font(.system(size: entry.depth == 0 ? 10.5 : 9.5, weight: .medium).monospacedDigit())
+                    .foregroundColor(.white.opacity(0.86))
+            )
+            let maxMetricW = max(0, rightCursor - (header.minX + padX + iconSize + 40))
+            let metricSize = resolvedMetric.measure(in: CGSize(width: maxMetricW, height: header.height))
+            let drawnMetricW = min(maxMetricW, metricSize.width)
+            if drawnMetricW > 4 {
+                let metricX = rightCursor - drawnMetricW
+                var metricClip = clipped
+                metricClip.clip(to: Path(CGRect(x: metricX, y: header.minY, width: drawnMetricW, height: header.height)))
+                metricClip.draw(resolvedMetric, at: CGPoint(x: metricX, y: midY), anchor: .leading)
+                rightCursor = metricX - 6
+            }
+        }
+
+        let titleX = header.minX + padX + iconSize * 1.15 + 4.5
+        let titleMaxW = max(0, rightCursor - titleX)
+        if titleMaxW > 8 {
+            var titleClip = clipped
+            titleClip.clip(to: Path(CGRect(x: titleX, y: header.minY, width: titleMaxW, height: header.height)))
+            let resolvedTitle = titleClip.resolve(
+                Text(entry.title)
+                    .font(.system(size: entry.depth == 0 ? 11.5 : 10.5, weight: .semibold))
+                    .foregroundColor(.white)
+            )
+            titleClip.draw(resolvedTitle, at: CGPoint(x: titleX, y: midY), anchor: .leading)
+        }
+    }
+
+    private func drawLeafContents(in context: GraphicsContext, tile: TreemapGeometryCache.PlacedTile) {
+        let entry = tile.entry
+        let rect = tile.rect
+        let w = rect.width
+        let h = rect.height
+        let large = w >= 102 && h >= 70
+        let medium = w >= 52 && h >= 34
+        let compact = w >= 32 && h >= 18
+
+        guard medium || compact else { return }
+
+        var clipped = context
+        clipped.clip(to: Path(roundedRect: rect, cornerRadius: tile.radius))
+
+        if !tile.previewRects.isEmpty {
+            for (index, pRect) in tile.previewRects.enumerated() {
+                let p = Path(roundedRect: pRect, cornerRadius: 3)
+                clipped.fill(p, with: .color(.white.opacity(index.isMultiple(of: 2) ? 0.12 : 0.20)))
+                clipped.stroke(p, with: .color(.white.opacity(0.22)), lineWidth: 0.5)
+            }
+        }
+
+        if medium {
+            let pad: CGFloat = large ? 8.5 : 4.5
+            let innerW = max(0, w - pad * 2)
+            var cursorY = rect.minY + pad
+            var titleX = rect.minX + pad
+            var titleMaxW = innerW
+
+            if large {
+                var sym = clipped.resolve(Image(systemName: entry.symbol))
+                sym.shading = .color(.white)
+                clipped.draw(sym, in: CGRect(x: titleX, y: cursorY + 1.5, width: 12, height: 11))
+                titleX += 16
+                titleMaxW = max(0, titleMaxW - 16)
+                if entry.effectiveNode?.isDirectory == true {
+                    var chev = clipped.resolve(Image(systemName: "chevron.right"))
+                    chev.shading = .color(.white.opacity(0.8))
+                    clipped.draw(chev, in: CGRect(x: rect.maxX - pad - 6.5, y: cursorY + 2, width: 6.5, height: 9))
+                    titleMaxW = max(0, titleMaxW - 10)
+                }
+            }
+
+            let titleText = clipped.resolve(
+                Text(entry.title)
+                    .font(.system(size: large ? 12 : 10.5, weight: large ? .semibold : .medium))
+                    .foregroundColor(.white)
+            )
+            let titleLineH: CGFloat = large ? 15 : 13
+            var titleClip = clipped
+            titleClip.clip(to: Path(CGRect(x: titleX, y: cursorY, width: titleMaxW, height: titleLineH)))
+            titleClip.draw(titleText, in: CGRect(x: titleX, y: cursorY, width: titleMaxW, height: titleLineH))
+            cursorY += titleLineH + (large ? 3.5 : 1.5)
+
+            let sizeText = clipped.resolve(
+                Text(entry.sizeLabel)
+                    .font(.system(size: large ? 11 : 9.5).monospacedDigit())
+                    .foregroundColor(.white.opacity(0.90))
+            )
+            let sizeLineH: CGFloat = large ? 14 : 12
+            clipped.draw(sizeText, in: CGRect(x: rect.minX + pad, y: cursorY, width: innerW, height: sizeLineH))
+
+            if large && h > 104 && tile.previewRects.isEmpty && !entry.isPartial && entry.depth == 0 {
+                let pctText = clipped.resolve(
+                    Text(DiskMapFormat.percent(entry.weight, total: parentBytes))
+                        .font(.title3.weight(.semibold).monospacedDigit())
+                        .foregroundColor(.white)
+                )
+                clipped.draw(pctText, at: CGPoint(x: rect.minX + pad, y: rect.maxY - pad), anchor: .bottomLeading)
+            }
+        } else if compact {
+            let titleText = clipped.resolve(
+                Text(entry.title)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundColor(.white.opacity(0.94))
+            )
+            clipped.draw(titleText, in: CGRect(x: rect.minX + 3.5, y: rect.minY + 2, width: max(0, w - 7), height: max(0, h - 4)))
+        }
     }
 }

@@ -42,10 +42,14 @@ enum WallpaperCleanupPolicy {
     /// Fail closed when the system state cannot be read. This is also called by
     /// PathGate at confirmation/execution time, not just during preview.
     static func isSafeToTrash(_ path: String, home: String) -> Bool {
+        guard let state = protectionState(home: home) else { return false }
+        return isSafeToTrash(path, home: home, state: state)
+    }
+
+    private static func isSafeToTrash(_ path: String, home: String, state: ProtectionState) -> Bool {
         guard isManagedResourcePath(path, home: home),
               PathGate.normalize(path) == PathGate.standardizeOnly(path),
-              FileManager.default.fileExists(atPath: path),
-              let state = protectionState(home: home)
+              FileManager.default.fileExists(atPath: path)
         else { return false }
 
         if state.protectsAllManifestAssets { return false }
@@ -70,7 +74,7 @@ enum WallpaperCleanupPolicy {
         var rows: [String: (primary: String, extras: [String], bytes: UInt64)] = [:]
 
         func add(_ path: String) {
-            guard fm.fileExists(atPath: path), isSafeToTrash(path, home: home) else { return }
+            guard fm.fileExists(atPath: path), isSafeToTrash(path, home: home, state: state) else { return }
             let bytes = fileSize(path)
             guard bytes > 0 else { return }
             let id = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent

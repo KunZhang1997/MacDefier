@@ -48,39 +48,66 @@ struct CounterRateTracker<Key: Hashable> {
 }
 
 public final class DiskActivitySampler: Sampler<DiskActivity> {
-    private var processes = CounterRateTracker<String>()
+    private var processes = CounterRateTracker<ProcessRunKey>()
     private var devices = CounterRateTracker<UInt64>()
-    public override func samplingDidStart() { processes = .init(); devices = .init() }
+    private var mediaNameCache: [UInt64: String?] = [:]
+    private var lastTableUptime: Double?
+    public override func samplingDidStart() { processes = .init(); devices = .init(); lastTableUptime = nil }
     public override func read() {
-        let now = ProcessInfo.processInfo.systemUptime
-        var result: [ProcessDiskActivity] = []
-        var seen = Set<String>()
-        var unavailable = 0
-        let count = proc_listallpids(nil, 0)
-        guard count > 0 else { publish(nil); return }
-        var pids = [Int32](repeating: 0, count: Int(count) + 128)
-        let actual = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
-        for pid in pids.prefix(max(0, min(Int(actual), pids.count))) where pid > 0 {
-            guard shouldContinueCurrentRead else { return }
-            guard let identity = MonitoredProcessIdentity.read(pid: pid) else { unavailable += 1; continue }
-            var usage = rusage_info_current()
-            let code = withUnsafeMutablePointer(to: &usage) {
-                $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
-                    proc_pid_rusage(pid, RUSAGE_INFO_CURRENT, $0)
-                }
+        let maxAge = min(1.5, max(0.25, Double(interval) * 0.4))
+        guard let table = ProcessTableCache.recentOrCapture(
+            maxAge: maxAge,
+            newerThanUptime: lastTableUptime,
+            shouldContinue: { [weak self] in
+                self?.shouldContinueCurrentRead ?? false
             }
-            // An exited/replaced process must not contribute a counter to the previous identity.
-            guard code == 0, identity.isCurrent() else { unavailable += 1; continue }
-            seen.insert(identity.id)
-            if let rate = processes.sample(key: identity.id, read: usage.ri_diskio_bytesread,
-                                           write: usage.ri_diskio_byteswritten, time: now), rate.read + rate.write > 0 {
-                result.append(.init(identity: identity, rate: rate))
+        ) else {
+            publish(nil)
+            return
+        }
+        lastTableUptime = table.uptime
+        let sampleTime = table.uptime
+        var activeRates: [(key: ProcessRunKey, rate: IORate)] = []
+        var seen = Set<ProcessRunKey>()
+        seen.reserveCapacity(table.readableRUsageCount)
+
+        for entry in table.entries where entry.hasRUsage {
+            guard shouldContinueCurrentRead else { return }
+            let key = entry.runKey
+            seen.insert(key)
+            if let rate = processes.sample(
+                key: key,
+                read: entry.diskReadBytes,
+                write: entry.diskWriteBytes,
+                time: sampleTime
+            ), rate.read + rate.write > 0 {
+                activeRates.append((key: key, rate: rate))
             }
         }
         processes.retain(seen)
-        result.sort { $0.rate.read + $0.rate.write > $1.rate.read + $1.rate.write }
-        publish(.init(sampledAt: Date(), devices: readDevices(time: now), processes: Array(result.prefix(8)),
-                      readableProcesses: seen.count, unavailableProcesses: unavailable))
+        activeRates.sort { $0.rate.read + $0.rate.write > $1.rate.read + $1.rate.write }
+
+        // Resolve full MonitoredProcessIdentity only for the top active I/O processes.
+        var result: [ProcessDiskActivity] = []
+        result.reserveCapacity(min(8, activeRates.count))
+        for item in activeRates {
+            guard shouldContinueCurrentRead else { return }
+            if let identity = MonitoredProcessIdentity.read(pid: item.key.pid),
+               identity.startSeconds == item.key.startSeconds,
+               identity.startMicroseconds == item.key.startMicroseconds {
+                result.append(.init(identity: identity, rate: item.rate))
+                if result.count >= 8 { break }
+            }
+        }
+
+        let deviceTime = ProcessInfo.processInfo.systemUptime
+        publish(.init(
+            sampledAt: Date(),
+            devices: readDevices(time: deviceTime),
+            processes: result,
+            readableProcesses: seen.count,
+            unavailableProcesses: table.unavailableRUsageCount
+        ))
     }
 
     private static func physicalMediaName(_ driver: io_registry_entry_t) -> String? {
@@ -112,19 +139,31 @@ public final class DiskActivitySampler: Sampler<DiskActivity> {
         defer { IOObjectRelease(iterator) }
         var result: [DeviceDiskActivity] = []
         var seen = Set<UInt64>()
+        var seenAll = Set<UInt64>()
         while case let service = IOIteratorNext(iterator), service != 0 {
             defer { IOObjectRelease(service) }
-            // Skip image-backed storage and empty readers. A whole IOMedia child is the
-            // unit counted once, independent of APFS volumes mounted above it.
-            guard let mediaName = Self.physicalMediaName(service) else { continue }
             var id: UInt64 = 0
-            guard IORegistryEntryGetRegistryEntryID(service, &id) == KERN_SUCCESS,
+            guard IORegistryEntryGetRegistryEntryID(service, &id) == KERN_SUCCESS else { continue }
+            seenAll.insert(id)
+            // Skip image-backed storage and empty readers. Cache driver -> whole IOMedia name by registry ID.
+            let mediaName: String?
+            if let cached = mediaNameCache[id] {
+                mediaName = cached
+            } else {
+                let resolved = Self.physicalMediaName(service)
+                mediaNameCache[id] = .some(resolved)
+                mediaName = resolved
+            }
+            guard let mediaName,
                   let stats = IORegistryEntryCreateCFProperty(service, "Statistics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any],
                   let read = stats["Bytes (Read)"] as? NSNumber,
                   let write = stats["Bytes (Write)"] as? NSNumber else { continue }
             guard seen.insert(id).inserted else { continue }
             result.append(.init(id: id, name: mediaName,
                                 rate: devices.sample(key: id, read: read.uint64Value, write: write.uint64Value, time: time)))
+        }
+        if mediaNameCache.count > seenAll.count + 8 {
+            mediaNameCache = mediaNameCache.filter { seenAll.contains($0.key) }
         }
         devices.retain(seen)
         return result.sorted { $0.id < $1.id }

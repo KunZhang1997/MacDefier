@@ -133,4 +133,31 @@ final class LocalizationAndFormatTests: XCTestCase {
         )
         XCTAssertNotEqual(syntheticFolder.localizedWhatIsIt, syntheticFile.localizedWhatIsIt)
     }
+
+    func testProcessAgeFormattingAndLongRunningThreshold() {
+        let defaults = UserDefaults.standard
+        let prior = defaults.object(forKey: AppLanguage.storageKey)
+        defer {
+            if let prior {
+                defaults.set(prior, forKey: AppLanguage.storageKey)
+            } else {
+                defaults.removeObject(forKey: AppLanguage.storageKey)
+            }
+        }
+
+        XCTAssertFalse(Format.isLongRunningProcess(seconds: 86_399))
+        XCTAssertTrue(Format.isLongRunningProcess(seconds: 86_400))
+        XCTAssertTrue(Format.isLongRunningProcess(seconds: 3 * 86_400 + 4 * 3600))
+
+        defaults.set(AppLanguage.chinese.rawValue, forKey: AppLanguage.storageKey)
+        let zhThreeDays = Format.processAge(seconds: 3 * 86_400 + 4 * 3600)
+        XCTAssertTrue(zhThreeDays.contains("3"), "Expected 3 days in zh process age, got \(zhThreeDays)")
+        XCTAssertTrue(zhThreeDays.contains("4"), "Expected 4 hours in zh process age, got \(zhThreeDays)")
+
+        defaults.set(AppLanguage.english.rawValue, forKey: AppLanguage.storageKey)
+        let enThreeDays = Format.processAge(seconds: 3 * 86_400 + 4 * 3600)
+        XCTAssertTrue(enThreeDays.contains("3"), "Expected 3 days in en process age, got \(enThreeDays)")
+        XCTAssertTrue(enThreeDays.contains("4"), "Expected 4 hours in en process age, got \(enThreeDays)")
+        XCTAssertNotEqual(zhThreeDays, enThreeDays)
+    }
 }

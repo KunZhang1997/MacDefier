@@ -656,12 +656,12 @@ struct CleanupView: View {
             } label: {
                 Label(L10n.t("diskmap.reveal"), systemImage: "folder")
             }
-            if FileManager.default.fileExists(atPath: item.path) {
-                Button {
+            Button {
+                if FileManager.default.fileExists(atPath: item.path) {
                     quickLookURL = URL(fileURLWithPath: item.path)
-                } label: {
-                    Label(L10n.t("context.quick_look"), systemImage: "eye")
                 }
+            } label: {
+                Label(L10n.t("context.quick_look"), systemImage: "eye")
             }
             Divider()
             Button {

@@ -98,19 +98,33 @@ enum PetPackAnimation {
 // MARK: - Frame cache
 
 enum PetPackFrameCache {
-    private static let lock = NSLock()
-    private static var mem: [String: NSImage] = [:]
-    private static var sheetCG: [String: CGImage] = [:]
+    private final class CGImageBox {
+        let image: CGImage
+        init(_ image: CGImage) { self.image = image }
+    }
+
+    private static let frameCache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 180
+        c.totalCostLimit = 32 * 1024 * 1024 // 32 MiB decoded frame cap
+        return c
+    }()
+    private static let sheetCache: NSCache<NSString, CGImageBox> = {
+        let c = NSCache<NSString, CGImageBox>()
+        c.countLimit = 2
+        c.totalCostLimit = 48 * 1024 * 1024
+        return c
+    }()
+    private static let diskWriteQueue = DispatchQueue(label: "com.macdefier.pet.frameWrite", qos: .utility)
 
     static func clear() {
-        lock.lock(); mem.removeAll(); sheetCG.removeAll(); lock.unlock()
+        frameCache.removeAllObjects()
+        sheetCache.removeAllObjects()
     }
 
     static func image(packId: String, packDir: URL, sheetURL: URL, index: Int, manifest: PetPackManifest) -> NSImage? {
-        let key = "\(packId)#\(index)"
-        lock.lock()
-        if let hit = mem[key] { lock.unlock(); return hit }
-        lock.unlock()
+        let key = "\(packId)#\(index)" as NSString
+        if let hit = frameCache.object(forKey: key) { return hit }
 
         // 1) Prefer pre-sliced frames/f_XXX.png (most reliable)
         let frameURL = packDir
@@ -155,8 +169,9 @@ enum PetPackFrameCache {
             // if fw would be huge, still crop top-left cell-sized square
             let side = min(pw, ph, 256)
             if let cut = cg.cropping(to: CGRect(x: 0, y: 0, width: side, height: side)) {
-                let img = nsImage(cut)
-                store(key, img)
+                let detached = detachCroppedImage(cut)
+                let img = nsImage(detached)
+                store(key, img, pixelCost: detached.width * detached.height * 4)
                 return img
             }
             return nil
@@ -166,8 +181,9 @@ enum PetPackFrameCache {
             // single-image pack: still never show raw giant sheet in pet slot — center square
             let side = min(pw, ph)
             if let cut = cg.cropping(to: CGRect(x: (pw - side) / 2, y: (ph - side) / 2, width: side, height: side)) {
-                let img = nsImage(cut)
-                store(key, img)
+                let detached = detachCroppedImage(cut)
+                let img = nsImage(detached)
+                store(key, img, pixelCost: detached.width * detached.height * 4)
                 return img
             }
             return nil
@@ -179,22 +195,24 @@ enum PetPackFrameCache {
         let row = i / cols
         let rect = CGRect(x: col * fw, y: row * fh, width: fw, height: fh)
         guard let cut = cg.cropping(to: rect) else { return nil }
-        // Optional: also write frame file for next time
-        writeFrameFile(cut, to: frameURL)
-        let img = nsImage(cut)
-        store(key, img)
+        let detached = detachCroppedImage(cut)
+        // Persist pre-sliced frame off the caller thread (never blocks @MainActor)
+        diskWriteQueue.async {
+            Self.writeFrameFile(detached, to: frameURL)
+        }
+        let img = nsImage(detached)
+        store(key, img, pixelCost: detached.width * detached.height * 4)
         return img
     }
 
     private static func sheet(_ url: URL) -> CGImage? {
-        let path = url.path
-        lock.lock()
-        if let s = sheetCG[path] { lock.unlock(); return s }
-        lock.unlock()
+        let pathKey = url.path as NSString
+        if let s = sheetCache.object(forKey: pathKey) { return s.image }
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
               let cg = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCache: true] as CFDictionary)
         else { return nil }
-        lock.lock(); sheetCG[path] = cg; lock.unlock()
+        let cost = max(1, cg.width * cg.height * 4)
+        sheetCache.setObject(CGImageBox(cg), forKey: pathKey, cost: cost)
         return cg
     }
 
@@ -207,19 +225,42 @@ enum PetPackFrameCache {
         return img
     }
 
-    private static func writeFrameFile(_ cg: CGImage, to url: URL) {
-        let dir = url.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) else { return }
-        CGImageDestinationAddImage(dest, cg, nil)
-        CGImageDestinationFinalize(dest)
+    /// Copies a cropped sub-image into its own standalone backing bitmap so caching a single
+    /// frame never retains the entire parent spritesheet's pixel buffer in memory.
+    private static func detachCroppedImage(_ cg: CGImage) -> CGImage {
+        let w = cg.width
+        let h = cg.height
+        guard w > 0, h > 0,
+              let ctx = CGContext(
+                data: nil,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              )
+        else { return cg }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage() ?? cg
     }
 
-    private static func store(_ key: String, _ img: NSImage) {
-        lock.lock()
-        if mem.count > 500 { mem.removeAll(keepingCapacity: true) }
-        mem[key] = img
-        lock.unlock()
+    private static func writeFrameFile(_ cg: CGImage, to url: URL) {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        guard !fm.fileExists(atPath: url.path) else { return }
+        let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: tmp) }
+        guard let dest = CGImageDestinationCreateWithURL(tmp as CFURL, "public.png" as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(dest, cg, nil)
+        guard CGImageDestinationFinalize(dest) else { return }
+        _ = Darwin.rename(tmp.path, url.path)
+    }
+
+    private static func store(_ key: NSString, _ img: NSImage, pixelCost: Int? = nil) {
+        let cost = pixelCost ?? max(1, Int(img.size.width * img.size.height) * 4)
+        frameCache.setObject(img, forKey: key, cost: cost)
     }
 }
 

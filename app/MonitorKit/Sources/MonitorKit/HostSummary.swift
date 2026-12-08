@@ -84,8 +84,16 @@ public struct HostSummary: Sendable, Equatable {
         }()
 
         let gpuCoreLabel: String = {
-            if let c = gpus.first?.cores, c > 0 { return "\(c)" }
-            if let m = gpus.first?.model, !m.isEmpty { return m }
+            if let gpu = gpus.first {
+                let model = gpu.model.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let c = gpu.cores, c > 0 {
+                    if !model.isEmpty && model != "Apple GPU" {
+                        return "\(model) (\(c))"
+                    }
+                    return "\(c)"
+                }
+                if !model.isEmpty { return model }
+            }
             return "—"
         }()
 
@@ -153,14 +161,13 @@ public enum MacHardwareIdentity {
     /// 后台刷新完成后回调（主线程安全由调用方保证）
     public static var onIdentityUpdated: (() -> Void)?
 
-    /// 非阻塞：内存 → 磁盘 → 快路径；并触发后台 profiler（最多一次并发）。
+    /// 非阻塞：内存 → 磁盘 → 快路径；仅在磁盘缓存未命中时才触发后台 profiler（避免每次启动白跑 system_profiler）。
     /// **绝不在持 lock 时写 UserDefaults**（会 post 通知 → SwiftUI 抢主线程 → 与主线程 resolve 死锁）。
     public static func resolve() -> Result {
         lock.lock()
         if let cache {
             let hit = cache
             lock.unlock()
-            scheduleBackgroundRefreshIfNeeded()
             return hit
         }
         lock.unlock()
@@ -170,8 +177,8 @@ public enum MacHardwareIdentity {
             lock.lock()
             if cache == nil { cache = disk }
             let hit = cache ?? disk
+            backgroundRefreshStarted = true
             lock.unlock()
-            scheduleBackgroundRefreshIfNeeded()
             return hit
         }
 
@@ -180,7 +187,8 @@ public enum MacHardwareIdentity {
         if cache == nil { cache = fast }
         let hit = cache ?? fast
         lock.unlock()
-        persist(hit) // 锁外
+        // Do NOT persist the unenriched fast fallback to UserDefaults — otherwise a quit before
+        // system_profiler completes would permanently lock out full model/screen-size enrichment.
         scheduleBackgroundRefreshIfNeeded()
         return hit
     }
@@ -237,7 +245,9 @@ public enum MacHardwareIdentity {
         lock.lock()
         cache = result
         lock.unlock()
-        persist(result) // 必须锁外：UserDefaults 会触发主线程 SwiftUI 观察者
+        if machineName != nil {
+            persist(result) // 必须锁外：UserDefaults 会触发主线程 SwiftUI 观察者
+        }
         return result
     }
 
@@ -274,6 +284,7 @@ public enum MacHardwareIdentity {
     private static func loadPersisted() -> Result? {
         guard let data = UserDefaults.standard.data(forKey: persistKey),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+              obj["source"] == "full",
               let id = obj["modelID"], !id.isEmpty,
               let model = obj["displayModel"], !model.isEmpty,
               let chip = obj["displayChip"], !chip.isEmpty
@@ -286,6 +297,7 @@ public enum MacHardwareIdentity {
 
     private static func persist(_ r: Result) {
         let obj: [String: String] = [
+            "source": "full",
             "modelID": r.modelID,
             "displayModel": r.displayModel,
             "displayChip": r.displayChip,
@@ -329,7 +341,7 @@ public enum MacHardwareIdentity {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
         guard service != 0 else { return nil }
         defer { IOObjectRelease(service) }
-        guard let cf = IORegistryEntryCreateCFProperty(service, "model" as CFString, kCFAllocatorDefault, 0)?.takeUnretainedValue() else {
+        guard let cf = IORegistryEntryCreateCFProperty(service, "model" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else {
             return nil
         }
         if let data = cf as? Data,
@@ -347,27 +359,32 @@ public enum MacHardwareIdentity {
 
     // MARK: system_profiler（Stats getModel）
 
-    private static func systemProfilerHardware() -> (name: String, chip: String, model: String?)? {
-        guard let jsonText = runProcess(
-            path: "/usr/sbin/system_profiler",
-            arguments: ["SPHardwareDataType", "-json"]
-        ) else { return nil }
-
-        guard let data = jsonText.data(using: .utf8),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+    static func parseSystemProfilerHardwareJSON(_ data: Data) -> (name: String, chip: String?, model: String?)? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let arr = root["SPHardwareDataType"] as? [[String: Any]],
               let first = arr.first
         else { return nil }
 
         let name = (first["machine_name"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let chip = (first["chip_type"] as? String)?
+        let rawChip = ((first["chip_type"] as? String) ?? (first["cpu_type"] as? String))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let chip = (rawChip?.isEmpty == false) ? rawChip : nil
         let model = (first["machine_model"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard let name, !name.isEmpty else { return nil }
-        return (name, chip ?? "", model)
+        return (name, chip, model)
+    }
+
+    private static func systemProfilerHardware() -> (name: String, chip: String?, model: String?)? {
+        guard let jsonText = runProcess(
+            path: "/usr/sbin/system_profiler",
+            arguments: ["SPHardwareDataType", "-json"]
+        ),
+              let data = jsonText.data(using: .utf8)
+        else { return nil }
+        return parseSystemProfilerHardwareJSON(data)
     }
 
     /// 内建屏分辨率 → 粗推 13/14/15/16（系统不直接给英寸时的辅助）

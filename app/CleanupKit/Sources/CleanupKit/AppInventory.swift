@@ -236,7 +236,17 @@ public enum AppInventory {
         var sizeState: AppSizeState = .pending
         if computeSize {
             let budget = SizeBudget(timeLimit: sizeTimeLimit, environment: sizeEnvironment)
-            appBytes = directorySize(url.path, budget: budget, isCancelled: isCancelled)
+            let usePersistentBundleCache = (sizeEnvironment.home == home && sizeEnvironment.nodeLimit == 400_000 && sizeTimeLimit >= 8)
+            if usePersistentBundleCache,
+               let cachedBytes = APFSVolumeIndex.shared.cachedAppBundleSize(at: url.path, version: version) {
+                appBytes = cachedBytes
+                budget.hasMeasurement = true
+            } else {
+                appBytes = directorySize(url.path, budget: budget, isCancelled: isCancelled)
+                if usePersistentBundleCache, !budget.incomplete, !isCancelled(), appBytes > 0 {
+                    APFSVolumeIndex.shared.storeAppBundleSize(at: url.path, version: version, bytes: appBytes)
+                }
+            }
             let paths = relatedDataPaths(name: name, bundleID: bundleID, appPath: url.path,
                                          environment: sizeEnvironment, budget: budget, isCancelled: isCancelled)
             for path in paths {
@@ -531,41 +541,209 @@ public enum AppInventory {
         if rootKind == mode_t(S_IFREG) { return budget.allocatedBytes(root) }
         guard rootKind == mode_t(S_IFDIR) else { budget.incomplete = true; return 0 }
 
-        // Iterative descriptor-bound traversal avoids both recursive stack growth
-        // and following a directory replaced with a symlink after its stat.
-        var stack: [UnsafeMutablePointer<DIR>] = []
-        defer { for directory in stack { closedir(directory) } }
-        func enter(_ parentFD: Int32, _ leaf: String, expected: stat) {
-            guard budget.canContinue(isCancelled), !budget.visitedDirectories.contains(SizeFileID(expected)) else { return }
-            let fd = openat(parentFD, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard fd >= 0 else { budget.incomplete = true; return }
-            var fresh = stat()
-            guard fstat(fd, &fresh) == 0, SizeFileID(fresh) == SizeFileID(expected) else {
-                close(fd); budget.incomplete = true; return
-            }
-            guard let directory = fdopendir(fd) else { close(fd); budget.incomplete = true; return }
-            budget.visitedDirectories.insert(SizeFileID(fresh))
-            stack.append(directory)
+        let rootFD = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard rootFD >= 0 else { budget.incomplete = true; return 0 }
+        var freshRoot = stat()
+        guard fstat(rootFD, &freshRoot) == 0, SizeFileID(freshRoot) == SizeFileID(root) else {
+            close(rootFD); budget.incomplete = true; return 0
         }
-        enter(parent, name, expected: root)
+        guard budget.visitedDirectories.insert(SizeFileID(freshRoot)).inserted else {
+            close(rootFD); return 0
+        }
+
+        // Fast iterative getattrlistbulk (64KB buffer) with descriptor-bound symlink protection
+        // and fallback to readdir+fstatat on filesystems returning ENOTSUP/EINVAL.
+        let bufferSize = 64 * 1024
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 8)
+        defer { buffer.deallocate() }
+
+        var attrList = attrlist()
+        attrList.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        attrList.commonattr =
+            attrgroup_t(bitPattern: Int32(bitPattern: ATTR_CMN_RETURNED_ATTRS)) |
+            attrgroup_t(ATTR_CMN_ERROR) |
+            attrgroup_t(ATTR_CMN_NAME) |
+            attrgroup_t(ATTR_CMN_DEVID) |
+            attrgroup_t(ATTR_CMN_OBJTYPE) |
+            attrgroup_t(ATTR_CMN_FILEID)
+        attrList.fileattr =
+            attrgroup_t(ATTR_FILE_LINKCOUNT) |
+            attrgroup_t(ATTR_FILE_ALLOCSIZE)
+
         var total: UInt64 = 0
-        while let directory = stack.last, budget.canContinue(isCancelled) {
-            errno = 0
-            guard let entry = readdir(directory) else {
-                if errno == 0 { budget.hasMeasurement = true } else { budget.incomplete = true }
-                closedir(directory)
-                stack.removeLast()
-                continue
+        // Keep at most 1 directory FD open at a time (avoids macOS 256 RLIMIT_NOFILE exhaustion
+        // and guarantees zero FD leaks on cancellation or budget cutoff).
+        struct DirFrame {
+            let path: String
+            let expectedID: SizeFileID
+            let preOpenedFD: Int32?
+        }
+        var stack: [DirFrame] = [DirFrame(path: path, expectedID: SizeFileID(freshRoot), preOpenedFD: rootFD)]
+        defer {
+            for frame in stack {
+                if let fd = frame.preOpenedFD, fd >= 0 { close(fd) }
             }
-            let child = directoryEntryName(entry)
-            if child == "." || child == ".." { continue }
-            guard budget.consume(isCancelled) else { break }
-            var info = stat()
-            guard fstatat(dirfd(directory), child, &info, AT_SYMLINK_NOFOLLOW) == 0 else { budget.incomplete = true; continue }
-            switch info.st_mode & mode_t(S_IFMT) {
-            case mode_t(S_IFREG): total = budget.add(total, budget.allocatedBytes(info))
-            case mode_t(S_IFDIR): enter(dirfd(directory), child, expected: info)
-            default: break // Symlinks and special files are never followed/opened.
+        }
+
+        func fallbackDir(_ fd: Int32, dirPath: String, discovered: inout [DirFrame]) {
+            let dupFD = fcntl(fd, F_DUPFD_CLOEXEC, 0)
+            guard dupFD >= 0, let directory = fdopendir(dupFD) else {
+                if dupFD >= 0 { close(dupFD) }
+                budget.incomplete = true
+                return
+            }
+            defer { closedir(directory) }
+            let dirFD = dirfd(directory)
+            lseek(dirFD, 0, SEEK_SET)
+            while budget.canContinue(isCancelled) {
+                errno = 0
+                guard let entry = readdir(directory) else {
+                    if errno == 0 { budget.hasMeasurement = true } else { budget.incomplete = true }
+                    break
+                }
+                let child = directoryEntryName(entry)
+                if child == "." || child == ".." { continue }
+                guard budget.consume(isCancelled) else { break }
+                var info = stat()
+                guard fstatat(dirFD, child, &info, AT_SYMLINK_NOFOLLOW) == 0 else { budget.incomplete = true; continue }
+                switch info.st_mode & mode_t(S_IFMT) {
+                case mode_t(S_IFREG): total = budget.add(total, budget.allocatedBytes(info))
+                case mode_t(S_IFDIR):
+                    let childID = SizeFileID(info)
+                    guard !budget.visitedDirectories.contains(childID) else { continue }
+                    let childPath = dirPath == "/" ? "/\(child)" : "\(dirPath)/\(child)"
+                    discovered.append(DirFrame(path: childPath, expectedID: childID, preOpenedFD: nil))
+                default: break
+                }
+            }
+        }
+
+        while budget.canContinue(isCancelled), let frame = stack.popLast() {
+            let fd: Int32
+            if let pre = frame.preOpenedFD {
+                fd = pre
+            } else {
+                guard !budget.visitedDirectories.contains(frame.expectedID) else { continue }
+                let opened = open(frame.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                guard opened >= 0 else {
+                    budget.incomplete = true
+                    continue
+                }
+                var cf = stat()
+                guard fstat(opened, &cf) == 0, SizeFileID(cf) == frame.expectedID else {
+                    close(opened)
+                    budget.incomplete = true
+                    continue
+                }
+                guard budget.visitedDirectories.insert(frame.expectedID).inserted else {
+                    close(opened)
+                    continue
+                }
+                fd = opened
+            }
+            defer { close(fd) }
+
+            var discovered: [DirFrame] = []
+            while budget.canContinue(isCancelled) {
+                errno = 0
+                let count = getattrlistbulk(fd, &attrList, buffer, bufferSize, UInt64(FSOPT_NOFOLLOW))
+                if count == 0 {
+                    budget.hasMeasurement = true
+                    break
+                }
+                if count < 0 {
+                    if errno == ENOTSUP || errno == EINVAL {
+                        fallbackDir(fd, dirPath: frame.path, discovered: &discovered)
+                    } else {
+                        budget.incomplete = true
+                    }
+                    break
+                }
+                var off = 0
+                for _ in 0..<count {
+                    guard off + 24 <= bufferSize else { break }
+                    let ptr = buffer.advanced(by: off)
+                    let length = Int(ptr.load(as: UInt32.self))
+                    guard length >= 24, off + length <= bufferSize else { break }
+
+                    var cur = 4
+                    let ret = ptr.load(fromByteOffset: cur, as: attribute_set_t.self)
+                    cur += MemoryLayout<attribute_set_t>.size
+
+                    var entryErr: UInt32 = 0
+                    if ret.commonattr & attrgroup_t(ATTR_CMN_ERROR) != 0, cur + 4 <= length {
+                        entryErr = ptr.load(fromByteOffset: cur, as: UInt32.self)
+                        cur += 4
+                    }
+                    var nameOffset = -1
+                    if ret.commonattr & attrgroup_t(ATTR_CMN_NAME) != 0,
+                       cur + MemoryLayout<attrreference_t>.size <= length {
+                        let ref = ptr.load(fromByteOffset: cur, as: attrreference_t.self)
+                        nameOffset = cur + Int(ref.attr_dataoffset)
+                        cur += MemoryLayout<attrreference_t>.size
+                    }
+                    if entryErr != 0 {
+                        budget.incomplete = true
+                        off += length
+                        continue
+                    }
+                    var dev: dev_t = 0
+                    if ret.commonattr & attrgroup_t(ATTR_CMN_DEVID) != 0, cur + 4 <= length {
+                        dev = ptr.load(fromByteOffset: cur, as: dev_t.self)
+                        cur += 4
+                    }
+                    var objType: UInt32 = 0
+                    if ret.commonattr & attrgroup_t(ATTR_CMN_OBJTYPE) != 0, cur + 4 <= length {
+                        objType = ptr.load(fromByteOffset: cur, as: UInt32.self)
+                        cur += 4
+                    }
+                    var fileID: UInt64 = 0
+                    if ret.commonattr & attrgroup_t(ATTR_CMN_FILEID) != 0, cur + 8 <= length {
+                        fileID = ptr.loadUnaligned(fromByteOffset: cur, as: UInt64.self)
+                        cur += 8
+                    }
+                    var linkCount: UInt32 = 1
+                    if ret.fileattr & attrgroup_t(ATTR_FILE_LINKCOUNT) != 0, cur + 4 <= length {
+                        linkCount = ptr.load(fromByteOffset: cur, as: UInt32.self)
+                        cur += 4
+                    }
+                    var allocSize: Int64 = 0
+                    if ret.fileattr & attrgroup_t(ATTR_FILE_ALLOCSIZE) != 0, cur + 8 <= length {
+                        allocSize = ptr.loadUnaligned(fromByteOffset: cur, as: Int64.self)
+                        cur += 8
+                    }
+
+                    if nameOffset >= 0, nameOffset < length {
+                        let cName = ptr.advanced(by: nameOffset).assumingMemoryBound(to: CChar.self)
+                        if cName[0] == 0x2E && (cName[1] == 0 || (cName[1] == 0x2E && cName[2] == 0)) {
+                            off += length
+                            continue
+                        }
+                        guard budget.consume(isCancelled) else { break }
+                        if objType == VREG.rawValue {
+                            var synthetic = stat()
+                            synthetic.st_dev = dev
+                            synthetic.st_ino = fileID
+                            synthetic.st_nlink = nlink_t(min(linkCount, UInt32(nlink_t.max)))
+                            synthetic.st_blocks = blkcnt_t(max(0, allocSize) / 512)
+                            total = budget.add(total, budget.allocatedBytes(synthetic))
+                        } else if objType == VDIR.rawValue {
+                            var syntheticDir = stat()
+                            syntheticDir.st_dev = dev
+                            syntheticDir.st_ino = fileID
+                            let expectedID = SizeFileID(syntheticDir)
+                            if !budget.visitedDirectories.contains(expectedID) {
+                                let name = String(cString: cName)
+                                let childPath = frame.path == "/" ? "/\(name)" : "\(frame.path)/\(name)"
+                                discovered.append(DirFrame(path: childPath, expectedID: expectedID, preOpenedFD: nil))
+                            }
+                        }
+                    }
+                    off += length
+                }
+            }
+            if !discovered.isEmpty {
+                stack.append(contentsOf: discovered.reversed())
             }
         }
         return total

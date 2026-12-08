@@ -29,13 +29,27 @@ enum AppLanguage: String, CaseIterable, Identifiable {
 
     private static let cacheLock = NSLock()
     private static var cachedCurrent: AppLanguage?
+    private static var cachedRawValue: String?
+    private static var hasCachedRawValue = false
+    private static var cacheGeneration: UInt64 = 0
     private static let observerSetup: Void = {
         NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
             object: UserDefaults.standard,
             queue: nil
         ) { _ in
-            invalidateCache()
+            // Only invalidate when `app.language` itself actually changed, not on every
+            // unrelated UserDefaults write (window frames, pet drag coords, monitor prefs, etc.).
+            let raw = UserDefaults.standard.string(forKey: storageKey)
+            cacheLock.lock()
+            let changed = !hasCachedRawValue || cachedRawValue != raw
+            if changed {
+                cachedCurrent = nil
+                cachedRawValue = raw
+                hasCachedRawValue = true
+                cacheGeneration &+= 1
+            }
+            cacheLock.unlock()
         }
         NotificationCenter.default.addObserver(
             forName: NSLocale.currentLocaleDidChangeNotification,
@@ -49,6 +63,8 @@ enum AppLanguage: String, CaseIterable, Identifiable {
     static func invalidateCache() {
         cacheLock.lock()
         cachedCurrent = nil
+        hasCachedRawValue = false
+        cacheGeneration &+= 1
         cacheLock.unlock()
     }
 
@@ -61,10 +77,11 @@ enum AppLanguage: String, CaseIterable, Identifiable {
             cacheLock.unlock()
             return cached
         }
+        let gen = cacheGeneration
         cacheLock.unlock()
 
-        let resolved: AppLanguage
         let raw = UserDefaults.standard.string(forKey: storageKey)
+        let resolved: AppLanguage
         if let raw, raw != "system", let lang = AppLanguage(rawValue: raw) {
             resolved = lang
         } else {
@@ -72,7 +89,11 @@ enum AppLanguage: String, CaseIterable, Identifiable {
         }
 
         cacheLock.lock()
-        cachedCurrent = resolved
+        if cacheGeneration == gen {
+            cachedCurrent = resolved
+            cachedRawValue = raw
+            hasCachedRawValue = true
+        }
         cacheLock.unlock()
         return resolved
     }

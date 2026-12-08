@@ -4,7 +4,7 @@ import Combine
 import Foundation
 
 enum MonitorSamplerID: CaseIterable, Hashable {
-    case cpuLoad, cpuAverage, ram, topCPU, topRAM, disks, diskActivity, network, gpus, sensors, battery
+    case cpuLoad, cpuAverage, ram, topCPU, topRAM, disks, diskActivity, network, gpus, topGPU, sensors, battery
 }
 
 extension MonitorSnapshot {
@@ -19,9 +19,14 @@ extension MonitorSnapshot {
             processFamilies = []
             processFamiliesSampledAt = .distantPast
         }
+        if samplers.contains(.topCPU) {
+            runawayProcesses = []
+            runawayProcessesSampledAt = .distantPast
+        }
         if samplers.contains(.diskActivity) { diskActivity = nil }
         if samplers.contains(.disks) { disks = []; disksSampledAt = .distantPast }
         if samplers.contains(.gpus) { gpus = []; gpusSampledAt = .distantPast; dashGPUSeries = [] }
+        if samplers.contains(.topGPU) { topGPU = []; gpuFamilies = []; topGPUSampledAt = .distantPast }
         if samplers.contains(.sensors) { sensors = []; sensorsSampledAt = .distantPast }
         if samplers.contains(.battery) { battery = nil }
         if samplers.contains(.network) {
@@ -99,7 +104,7 @@ enum MonitorDemandPolicy {
         case .topCPU: return max(base, 4)
         case .topRAM: return max(base, 10)
         case .disks, .diskActivity, .sensors: return max(base, 5)
-        case .gpus: return max(base, 3)
+        case .gpus, .topGPU: return max(base, 3)
         case .battery: return max(base, 15)
         }
     }
@@ -134,6 +139,7 @@ public final class MonitorService: ObservableObject {
     private let disks = DiskCapacitySampler(interval: 5)
     private let network = NetworkUsageSampler(interval: 1)
     private let gpus = GPUInfoSampler(interval: 3)
+    private let topGPU = GPUProcessSampler(processLimit: 12, familyLimit: 10, interval: 3)
     private let sensors = SensorsSampler(interval: 5)
     private let battery = BatteryUsageSampler(interval: 15)
 
@@ -144,8 +150,11 @@ public final class MonitorService: ObservableObject {
 
     private let seriesLimit = 60
     private var lastHostRefresh: Date = .distantPast
-    private var lastFamilyRefresh: Date = .distantPast
+    private var lastRunawayRefreshAt: Date = .distantPast
+    private var lastFamilyCaptureAt: Date = .distantPast
     private var familyRefreshInFlight = false
+    private var pendingForegroundFamilyRefresh = false
+    private var lastNeedsFamilies = false
     private var diskIdentity = ""
     private var gpuIdentity = ""
 
@@ -169,6 +178,7 @@ public final class MonitorService: ObservableObject {
             .diskActivity: diskActivity,
             .network: network,
             .gpus: gpus,
+            .topGPU: topGPU,
             .sensors: sensors,
             .battery: battery,
         ]
@@ -280,6 +290,20 @@ public final class MonitorService: ObservableObject {
                 }
             }
         }
+        topGPU.publicationCallback = { [weak self] value, generation, sampledAt in
+            Task { @MainActor in
+                guard let self, self.topGPU.isPublicationCurrent(generation) else { return }
+                self.stage { snapshot in
+                    snapshot.topGPU = value?.processes ?? []
+                    snapshot.gpuFamilies = value?.families ?? []
+                    snapshot.topGPUSampledAt = value == nil ? .distantPast : sampledAt
+                    snapshot.topGPUFreshnessLimit = max(15, Double(self.topGPU.interval) * 2)
+                }
+                if value != nil {
+                    self.scheduleProcessFamilyRefreshIfNeeded()
+                }
+            }
+        }
         sensors.publicationCallback = { [weak self] value, generation, sampledAt in
             Task { @MainActor in
                 guard let self, self.sensors.isPublicationCurrent(generation) else { return }
@@ -311,6 +335,9 @@ public final class MonitorService: ObservableObject {
         demand.historyEnabled = enabled; demand.historyBoosted = boosted; applyDemand()
     }
     func setSystemSleeping(_ sleeping: Bool) {
+        if sleeping {
+            RunawayProcessInspector.resetObservationHistory()
+        }
         demand.sleeping = sleeping; applyDemand()
     }
 
@@ -393,12 +420,24 @@ public final class MonitorService: ObservableObject {
         }
         let restarting = desired.subtracting(activeSamplers)
         if !restarting.isEmpty {
-            stage { $0.prepareForSamplingRestart(restarting) }
+            stagedSnapshot.prepareForSamplingRestart(restarting)
+            commitStagedSnapshot()
         }
         for id in restarting {
             samplers[id]?.start()
         }
         activeSamplers = desired
+
+        let needsFamilies = (demand.mainWindowVisible && demand.monitorPageVisible)
+            || demand.menuBarPanelVisible
+            || demand.diagnosticDemandCount > 0
+        let enteredFamiliesDemand = !lastNeedsFamilies && needsFamilies
+        lastNeedsFamilies = needsFamilies
+        if needsFamilies,
+           (enteredFamiliesDemand || !stagedSnapshot.processFamiliesAreFresh()),
+           (activeSamplers.contains(.topCPU) || activeSamplers.contains(.topRAM) || activeSamplers.contains(.topGPU)) {
+            scheduleProcessFamilyRefreshIfNeeded(forceFamilies: enteredFamiliesDemand)
+        }
 
         let nextMode: MonitorSamplingMode
         if demand.sleeping {
@@ -428,42 +467,151 @@ public final class MonitorService: ObservableObject {
         scheduleSnapshotCommit()
     }
 
+    /// Triggers fresh CPU & GPU process reads (when active) before re-evaluating families and runaway processes,
+    /// so post-termination verification reflects live telemetry rather than a stale cached sample.
+    @discardableResult
+    public func refreshAfterProcessAction() async -> [ProcessFamilySummary] {
+        let waitCPU = activeSamplers.contains(.topCPU)
+        let waitGPU = activeSamplers.contains(.topGPU)
+        let prevCPUAt = stagedSnapshot.topCPUSampledAt
+        let prevGPUAt = stagedSnapshot.topGPUSampledAt
+        if waitCPU { topCPU.requestRead() }
+        if waitGPU { topGPU.requestRead() }
+        if waitCPU || waitGPU {
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .milliseconds(1200))
+            while !Task.isCancelled, clock.now < deadline {
+                let cpuReady = !waitCPU || stagedSnapshot.topCPUSampledAt > prevCPUAt
+                let gpuReady = !waitGPU || stagedSnapshot.topGPUSampledAt > prevGPUAt
+                if cpuReady && gpuReady { break }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+        }
+        return await refreshProcessFamiliesNow()
+    }
+
     @discardableResult
     public func refreshProcessFamiliesNow() async -> [ProcessFamilySummary] {
-        let families = await Task.detached(priority: .utility) {
-            ProcessFamilyInspector.capture(limit: 16)
+        let cpuInterval = topCPU.interval
+        let gpuInterval = topGPU.interval
+        let maxInterval = max(cpuInterval, gpuInterval)
+        let telemetryMaxAge = max(25.0, Double(maxInterval) * 2.0 + 10.0)
+        let observationMaxGap = max(35.0, Double(maxInterval) * 2.0 + 15.0)
+        let gpuStatsByPID = Self.gpuStatsMap(from: stagedSnapshot.topGPU)
+        let gpuSampledAt = stagedSnapshot.topGPUIsFresh() ? stagedSnapshot.topGPUSampledAt : nil
+        let (families, runawayResult) = await Task.detached(priority: .utility) {
+            let f = ProcessFamilyInspector.capture(gpuStatsByPID: gpuStatsByPID, limit: 16)
+            let r = RunawayProcessInspector.captureWithFreshness(
+                gpuStatsByPID: gpuStatsByPID,
+                gpuSampledAt: gpuSampledAt,
+                telemetryMaxAge: telemetryMaxAge,
+                observationMaxGap: observationMaxGap
+            )
+            return (f, r)
         }.value
         let now = Date()
-        lastFamilyRefresh = now
+        lastRunawayRefreshAt = now
+        lastFamilyCaptureAt = now
         stage {
             $0.processFamilies = families
             $0.processFamiliesSampledAt = families.isEmpty ? .distantPast : now
             $0.processFamiliesFreshnessLimit = max(25, Double(self.topRAM.interval) * 3)
+            if let runawayResult {
+                $0.runawayProcesses = runawayResult.findings
+                $0.runawayProcessesSampledAt = runawayResult.sampledAt
+                $0.runawayProcessesFreshnessLimit = max(25, Double(maxInterval) * 3)
+            }
         }
         commitStagedSnapshot()
         return families
     }
 
-    private func scheduleProcessFamilyRefreshIfNeeded() {
+    private func scheduleProcessFamilyRefreshIfNeeded(forceFamilies: Bool = false) {
         let now = Date()
-        guard !familyRefreshInFlight, now.timeIntervalSince(lastFamilyRefresh) >= 3.5 else { return }
+        let needsFamilies = (demand.mainWindowVisible && demand.monitorPageVisible)
+            || demand.menuBarPanelVisible
+            || demand.diagnosticDemandCount > 0
+        if familyRefreshInFlight {
+            if forceFamilies || needsFamilies {
+                pendingForegroundFamilyRefresh = true
+            }
+            return
+        }
+        if forceFamilies && needsFamilies {
+            guard now.timeIntervalSince(lastFamilyCaptureAt) >= 3.5 || !stagedSnapshot.processFamiliesAreFresh() else { return }
+        } else if needsFamilies {
+            guard now.timeIntervalSince(lastFamilyCaptureAt) >= 3.5 else { return }
+        } else {
+            guard now.timeIntervalSince(lastRunawayRefreshAt) >= 3.5 else { return }
+        }
+
         familyRefreshInFlight = true
-        lastFamilyRefresh = now
+        lastRunawayRefreshAt = now
+        if needsFamilies {
+            lastFamilyCaptureAt = now
+            pendingForegroundFamilyRefresh = false
+        }
         let ramInterval = topRAM.interval
+        let cpuInterval = topCPU.interval
+        let gpuInterval = topGPU.interval
+        let maxInterval = max(cpuInterval, gpuInterval)
+        let telemetryMaxAge = max(25.0, Double(maxInterval) * 2.0 + 10.0)
+        let observationMaxGap = max(35.0, Double(maxInterval) * 2.0 + 15.0)
+        let gpuStatsByPID = Self.gpuStatsMap(from: stagedSnapshot.topGPU)
+        let gpuSampledAt = stagedSnapshot.topGPUIsFresh() ? stagedSnapshot.topGPUSampledAt : nil
         Task { @MainActor [weak self] in
-            let families = await Task.detached(priority: .utility) {
-                ProcessFamilyInspector.capture(limit: 16)
+            let (families, runawayResult) = await Task.detached(priority: .utility) {
+                // Skip full ProcessFamilyInspector capture when only background history recording
+                // is active; RunawayProcessInspector issues zero syscalls unless a PID exceeds thresholds.
+                let f: [ProcessFamilySummary]? = needsFamilies
+                    ? ProcessFamilyInspector.capture(gpuStatsByPID: gpuStatsByPID, limit: 16)
+                    : nil
+                let r = RunawayProcessInspector.captureWithFreshness(
+                    gpuStatsByPID: gpuStatsByPID,
+                    gpuSampledAt: gpuSampledAt,
+                    telemetryMaxAge: telemetryMaxAge,
+                    observationMaxGap: observationMaxGap
+                )
+                return (f, r)
             }.value
             let capturedAt = Date()
             guard let self else { return }
             self.familyRefreshInFlight = false
-            guard self.activeSamplers.contains(.topCPU) || self.activeSamplers.contains(.topRAM) else { return }
+            let shouldFollowUp = self.pendingForegroundFamilyRefresh && !needsFamilies
+            self.pendingForegroundFamilyRefresh = false
+            guard self.activeSamplers.contains(.topCPU) || self.activeSamplers.contains(.topRAM) || self.activeSamplers.contains(.topGPU) else { return }
             self.stage {
-                $0.processFamilies = families
-                $0.processFamiliesSampledAt = families.isEmpty ? .distantPast : capturedAt
-                $0.processFamiliesFreshnessLimit = max(25, Double(ramInterval) * 3)
+                if let families {
+                    $0.processFamilies = families
+                    $0.processFamiliesSampledAt = families.isEmpty ? .distantPast : capturedAt
+                    $0.processFamiliesFreshnessLimit = max(25, Double(ramInterval) * 3)
+                }
+                if (self.activeSamplers.contains(.topCPU) || self.activeSamplers.contains(.topGPU)), let runawayResult {
+                    $0.runawayProcesses = runawayResult.findings
+                    $0.runawayProcessesSampledAt = runawayResult.sampledAt
+                    $0.runawayProcessesFreshnessLimit = max(25, Double(maxInterval) * 3)
+                }
+            }
+            if shouldFollowUp {
+                self.scheduleProcessFamilyRefreshIfNeeded(forceFamilies: true)
             }
         }
+    }
+
+    private static func gpuStatsMap(from processes: [GPUProcessUsage]) -> [Int: (usage: Double, accumulatedSeconds: Double)] {
+        var map: [Int: (usage: Double, accumulatedSeconds: Double)] = [:]
+        map.reserveCapacity(processes.count)
+        for p in processes {
+            if let existing = map[p.pid] {
+                map[p.pid] = (
+                    usage: max(existing.usage, p.usage),
+                    accumulatedSeconds: max(existing.accumulatedSeconds, p.accumulatedSeconds)
+                )
+            } else {
+                map[p.pid] = (p.usage, p.accumulatedSeconds)
+            }
+        }
+        return map
     }
 
     private func scheduleSnapshotCommit() {
@@ -471,11 +619,14 @@ public final class MonitorService: ObservableObject {
         snapshotCommitTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 50_000_000)
             guard !Task.isCancelled else { return }
-            self?.commitStagedSnapshot()
+            self?.commitStagedSnapshot(fromScheduledTask: true)
         }
     }
 
-    private func commitStagedSnapshot() {
+    private func commitStagedSnapshot(fromScheduledTask: Bool = false) {
+        if !fromScheduledTask {
+            snapshotCommitTask?.cancel()
+        }
         snapshotCommitTask = nil
         if Date().timeIntervalSince(lastHostRefresh) >= 30 {
             refreshHostIfNeeded(force: false, scheduleCommit: false)

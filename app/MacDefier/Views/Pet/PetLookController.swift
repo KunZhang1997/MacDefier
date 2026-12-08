@@ -18,6 +18,7 @@ final class PetLookController: ObservableObject {
     /// Window-space center of the pet (Cocoa: origin bottom-left).
     var petCenterInWindow: CGPoint?
     weak var hostWindow: NSWindow?
+    weak var trackingView: NSView?
     var petSize: CGFloat = 92
 
     private var blinkTask: Task<Void, Never>?
@@ -125,8 +126,8 @@ final class PetLookController: ObservableObject {
             w.acceptsMouseMovedEvents = true
         }
         trackTask = Task { [weak self] in
-            // ~30fps：够跟手，又不抢主线程
-            let interval: UInt64 = 33_000_000
+            // ~20fps: responsive eye tracking with ~33% fewer MainActor wakeups than 30fps
+            let interval: UInt64 = 50_000_000
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: interval)
                 await MainActor.run {
@@ -137,16 +138,27 @@ final class PetLookController: ObservableObject {
     }
 
     private func tickTrack() {
-        guard enabled else { return }
-        // App 非活跃（隐藏/焦点在别家）时不跟眼：30fps 轮询没必要白跑
+        guard enabled, active else { return }
+        // App 非活跃（隐藏/焦点在别家）时不跟眼：避免无效轮询
         guard NSApp.isActive else { return }
         // 尽量用宠物所在窗；否则 keyWindow
         let win = hostWindow ?? NSApp.keyWindow
         guard let win else { return }
-        win.acceptsMouseMovedEvents = true
-        hostWindow = win
+        if hostWindow !== win {
+            win.acceptsMouseMovedEvents = true
+            hostWindow = win
+        }
 
-        guard let center = petCenterInWindow else { return }
+        let center: CGPoint
+        if let view = trackingView, view.window === win {
+            let local = NSPoint(x: view.bounds.midX, y: view.bounds.midY)
+            center = view.convert(local, to: nil)
+            petCenterInWindow = center
+        } else if let cached = petCenterInWindow {
+            center = cached
+        } else {
+            return
+        }
 
         let screenPt = NSEvent.mouseLocation
         let frame = win.frame.insetBy(dx: 1, dy: 1)
@@ -238,11 +250,12 @@ final class PetLookController: ObservableObject {
     }
 
     private func animateLook(to target: CGPoint, duration: TimeInterval) async {
-        let steps = max(4, Int(duration / 0.03))
+        let steps = max(4, Int(duration / 0.06))
         let start = await MainActor.run { look }
         for i in 1...steps {
             if Task.isCancelled { return }
-            // 若中途鼠标回到窗内，idle 会被停掉；此处仍写 look 无妨
+            let stillActive = await MainActor.run { self.active && self.isIdlePlaying && self.enabled }
+            guard stillActive else { return }
             let t = CGFloat(i) / CGFloat(steps)
             let e = t < 0.5 ? 2 * t * t : 1 - pow(-2 * t + 2, 2) / 2
             let p = CGPoint(
@@ -252,7 +265,11 @@ final class PetLookController: ObservableObject {
             await MainActor.run { self.look = p }
             try? await Task.sleep(nanoseconds: UInt64(duration / Double(steps) * 1_000_000_000))
         }
-        await MainActor.run { self.look = target }
+        await MainActor.run {
+            if self.active && self.isIdlePlaying && self.enabled {
+                self.look = target
+            }
+        }
     }
 
     // MARK: - Blink
@@ -284,8 +301,9 @@ final class PetLookController: ObservableObject {
 }
 
 /// Invisible host: reports pet center in window coords for the tracking loop.
+/// Does NOT observe controller's @Published properties so 20Hz look updates never trigger updateNSView.
 struct PetLookTrackingHost: NSViewRepresentable {
-    @ObservedObject var controller: PetLookController
+    let controller: PetLookController
     var enabled: Bool
     var petSize: CGFloat
 
@@ -332,6 +350,7 @@ struct PetLookTrackingHost: NSViewRepresentable {
         }
 
         func publishCenter() {
+            controller?.trackingView = self
             guard let window else { return }
             let local = NSPoint(x: bounds.midX, y: bounds.midY)
             let inWindow = convert(local, to: nil)

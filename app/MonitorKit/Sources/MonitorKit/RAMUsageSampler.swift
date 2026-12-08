@@ -5,6 +5,17 @@ import Foundation
 import Darwin
 
 public final class RAMUsageSampler: Sampler<RAMUsage> {
+    private static let hostPort: mach_port_t = mach_host_self()
+    private static let pressureMIB: [Int32]? = resolveMIB("kern.memorystatus_vm_pressure_level")
+    private static let swapMIB: [Int32]? = resolveMIB("vm.swapusage")
+
+    private static func resolveMIB(_ name: String) -> [Int32]? {
+        var mib = [Int32](repeating: 0, count: 8)
+        var len = mib.count
+        guard sysctlnametomib(name, &mib, &len) == 0, len > 0 else { return nil }
+        return Array(mib.prefix(len))
+    }
+
     private var swapRates = CounterRateTracker<Int>()
     public override func samplingDidStart() { swapRates = .init() }
     private var totalSize: Double = 0
@@ -14,7 +25,7 @@ public final class RAMUsageSampler: Sampler<RAMUsage> {
         var count = UInt32(MemoryLayout<host_basic_info_data_t>.size / MemoryLayout<integer_t>.size)
         let kerr: kern_return_t = withUnsafeMutablePointer(to: &stats) {
             $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_info(mach_host_self(), HOST_BASIC_INFO, $0, &count)
+                host_info(Self.hostPort, HOST_BASIC_INFO, $0, &count)
             }
         }
         if kerr == KERN_SUCCESS {
@@ -27,7 +38,7 @@ public final class RAMUsageSampler: Sampler<RAMUsage> {
         var count = UInt32(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
         let result: kern_return_t = withUnsafeMutablePointer(to: &stats) {
             $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+                host_statistics64(Self.hostPort, HOST_VM_INFO64, $0, &count)
             }
         }
         guard result == KERN_SUCCESS, totalSize > 0 else {
@@ -76,7 +87,13 @@ public final class RAMUsageSampler: Sampler<RAMUsage> {
     typealias SysctlRead = (String, UnsafeMutableRawPointer, inout Int) -> Int32
 
     private static func readSysctl(_ name: String, _ value: UnsafeMutableRawPointer, _ size: inout Int) -> Int32 {
-        sysctlbyname(name, value, &size, nil, 0)
+        if name == "kern.memorystatus_vm_pressure_level", var mib = pressureMIB {
+            return sysctl(&mib, u_int(mib.count), value, &size, nil, 0)
+        }
+        if name == "vm.swapusage", var mib = swapMIB {
+            return sysctl(&mib, u_int(mib.count), value, &size, nil, 0)
+        }
+        return sysctlbyname(name, value, &size, nil, 0)
     }
 
     static func readPressure(using read: SysctlRead = readSysctl) -> MemoryPressureInfo {

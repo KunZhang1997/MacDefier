@@ -34,14 +34,20 @@ import OSLog
     /// Refresh an already-approved helper after an in-place app update/rebuild so
     /// launchd reaps any stale unlinked daemon and registers the current binary.
     /// Never registers a helper that the user has not already enabled.
-    static func synchronizeEnabledRegistrationIfNeeded(_ endpoint: UninstallHelperEndpoint) async {
-        let configOK = configurationAvailable(serviceName: endpoint.serviceName)
-        guard configOK, (try? UninstallHelperTrust.validateBundledHelper(endpoint: endpoint)) != nil else {
+    static func synchronizeEnabledRegistrationIfNeeded(
+        _ endpoint: UninstallHelperEndpoint,
+        prevalidatedConfigOK: Bool? = nil,
+        prevalidatedHelperOK: Bool? = nil,
+        precomputedFingerprint: String? = nil
+    ) async {
+        let configOK = prevalidatedConfigOK ?? configurationAvailable(serviceName: endpoint.serviceName)
+        let helperOK = prevalidatedHelperOK ?? ((try? UninstallHelperTrust.validateBundledHelper(endpoint: endpoint)) != nil)
+        guard configOK, helperOK else {
             setStoredFingerprint(nil, for: endpoint.serviceName)
             return
         }
         let helper = service(endpoint)
-        let fingerprint = bundledServiceFingerprint(serviceName: endpoint.serviceName)
+        let fingerprint = precomputedFingerprint ?? bundledServiceFingerprint(serviceName: endpoint.serviceName)
         await synchronizeEnabledRegistration(
             status: { helper.status },
             unregister: { try await helper.unregister() },
@@ -299,7 +305,7 @@ import OSLog
         if let lastError { throw lastError }
     }
 
-    static func bundledServiceFingerprint(serviceName: String, bundleURL: URL = Bundle.main.bundleURL) -> String? {
+    nonisolated static func bundledServiceFingerprint(serviceName: String, bundleURL: URL = Bundle.main.bundleURL) -> String? {
         guard configurationAvailable(serviceName: serviceName, bundleURL: bundleURL) else { return nil }
         let root = bundleURL.resolvingSymlinksInPath().standardizedFileURL
         let definition = root.appendingPathComponent("Contents/Library/LaunchDaemons/\(serviceName).plist")
@@ -316,7 +322,7 @@ import OSLog
         return "v1:\(digest):\(st.st_dev):\(st.st_ino)"
     }
 
-    static func configurationAvailable(serviceName: String, bundleURL: URL = Bundle.main.bundleURL) -> Bool {
+    nonisolated static func configurationAvailable(serviceName: String, bundleURL: URL = Bundle.main.bundleURL) -> Bool {
         let root = bundleURL.resolvingSymlinksInPath().standardizedFileURL
         let definition = root.appendingPathComponent("Contents/Library/LaunchDaemons/\(serviceName).plist")
         let executable = root.appendingPathComponent("Contents/MacOS/MacDefier-UninstallHelper")

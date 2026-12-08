@@ -7,8 +7,6 @@ import UniformTypeIdentifiers
 /// Pet uses AppKit drag so it won't move the window.
 /// Open chat always shows a fully-visible adaptive panel (not a clipped “mini” slice).
 struct MisterDefenderOverlay: View {
-    @EnvironmentObject private var monitor: MonitorService
-    @ObservedObject private var scan = DiagnosticScanService.shared
     @ObservedObject private var packStore = PetPackStore.shared
     @StateObject private var vm = AIChatViewModel()
     @StateObject private var pet = PetCoordinator()
@@ -20,7 +18,7 @@ struct MisterDefenderOverlay: View {
     @AppStorage(PetSkinStore.appStorageKey) private var skinRaw: String = PetSkinStore.defaultSkin.rawValue
     @AppStorage("ai.enabled") private var aiEnabled: Bool = true
     @AppStorage("ai.mode") private var aiModeRaw: String = AISettings.Mode.cloud.rawValue
-    @AppStorage(AppLanguage.storageKey) private var appLanguageRaw = AppLanguage.chinese.rawValue
+    @AppStorage(AppLanguage.storageKey) private var appLanguageRaw = AppLanguage.systemPreferred.rawValue
 
     @AppStorage("pet.drag.x") private var savedDragX: Double = 0
     @AppStorage("pet.drag.y") private var savedDragY: Double = 0
@@ -105,7 +103,7 @@ struct MisterDefenderOverlay: View {
                 petOverlay
             }
         }
-        .onAppear { MonitorAIAssist.shared.start(monitor: monitor) }
+        .onAppear { MonitorAIAssist.shared.start(monitor: MonitorService.shared) }
         .onReceive(NotificationCenter.default.publisher(for: .macDefierAISettingsDidChange)) { _ in
             vm.reloadSettings()
             if !shouldShowPet {
@@ -175,7 +173,7 @@ struct MisterDefenderOverlay: View {
                     if savedDragX == 0 && savedDragY == 0 { savedDragY = -dockInset }
                     reclamp(window: geo.size)
                     vm.reloadSettings()
-                    pet.start(monitor: monitor)
+                    pet.start(monitor: MonitorService.shared)
                     pet.setChatOpen(isOpen)
                     pet.setAIOff(aiIsOff)
                     pet.setAISending(vm.isSending)
@@ -193,13 +191,15 @@ struct MisterDefenderOverlay: View {
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { note in
-                    guard let window = note.object as? NSWindow, window == NSApp.mainWindow else { return }
+                    guard let window = note.object as? NSWindow,
+                          window.identifier?.rawValue == AppDelegate.mainWindowID else { return }
                     pet.stop()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { note in
-                    guard let window = note.object as? NSWindow, window == NSApp.mainWindow else { return }
+                    guard let window = note.object as? NSWindow,
+                          window.identifier?.rawValue == AppDelegate.mainWindowID else { return }
                     if window.occlusionState.contains(.visible) && !window.isMiniaturized {
-                        pet.start(monitor: monitor)
+                        pet.start(monitor: MonitorService.shared)
                     } else {
                         pet.stop()
                     }
@@ -225,10 +225,9 @@ struct MisterDefenderOverlay: View {
                     vm.reloadSettings()
                 }
                 .onChange(of: appLanguageRaw) { _, _ in
-                    // Generated findings must switch language even away from Home.
-                    // Historical chat messages remain untouched.
+                    // Diagnostic relocalization is handled unconditionally by ContentView;
+                    // the pet overlay only clears transient banter lines.
                     pet.clearBanter()
-                    scan.relocalizeForCurrentLanguage(monitor: monitor)
                 }
                 .onChange(of: vm.isSending) { _, sending in pet.setAISending(sending) }
                 .onChange(of: packStore.activePackId) { _, _ in
@@ -451,6 +450,7 @@ struct MisterDefenderOverlay: View {
                             size: 28,
                             showsOnlineDot: false,
                             tracksLook: false,
+                            animates: vm.isSending,
                             preferCustomPack: false,
                             dimmed: aiIsOff
                         ) {}

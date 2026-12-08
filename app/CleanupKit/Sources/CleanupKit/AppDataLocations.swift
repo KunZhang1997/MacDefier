@@ -3,39 +3,42 @@
 import Foundation
 
 public enum AppDataLocations {
-    private static var home: String {
-        FileManager.default.homeDirectoryForCurrentUser.path
-    }
+    private static let defaultHome: String = FileManager.default.homeDirectoryForCurrentUser.path
+    private static var home: String { defaultHome }
 
     /// Roots allowed for **inventory scan only** (exact path or under prefix).
     /// 删除闸见 `ProtectedMediaRoots`：媒体库根可盘点，但清理/卸载一律拒绝。
-    public static var allowedRoots: [String] {
-        [
-            "\(home)/Library/Application Support/com.apple.wallpaper/aerials",
-            "\(home)/Library/Application Support/com.netease.mumu.nemux",
-            "\(home)/Library/Application Support/SpeakSend",
-            "\(home)/.colima",
-            "\(home)/.ollama",
-            "\(home)/.lmstudio",
-            "\(home)/.cache/llama.cpp",
-            "\(home)/.cache/whisper",
-            "\(home)/Music/Music Library.musiclibrary",
-            "\(home)/Music/Music",
-            "\(home)/Movies/TV",
-            "\(home)/Movies/Videos",
-            "\(home)/Pictures/Photos Library.photoslibrary"
-        ]
-    }
+    public static let allowedRoots: [String] = [
+        "\(defaultHome)/Library/Application Support/com.apple.wallpaper/aerials",
+        "\(defaultHome)/Library/Application Support/com.netease.mumu.nemux",
+        "\(defaultHome)/Library/Application Support/SpeakSend",
+        "\(defaultHome)/.colima",
+        "\(defaultHome)/.ollama",
+        "\(defaultHome)/.lmstudio",
+        "\(defaultHome)/.cache/llama.cpp",
+        "\(defaultHome)/.cache/whisper",
+        "\(defaultHome)/Music/Music Library.musiclibrary",
+        "\(defaultHome)/Music/Music",
+        "\(defaultHome)/Movies/TV",
+        "\(defaultHome)/Movies/Videos",
+        "\(defaultHome)/Pictures/Photos Library.photoslibrary"
+    ]
 
     public static func isUnderAllowedRoot(_ path: String) -> Bool {
-        let resolved = normalize(path)
-        return allowedRoots.contains { root in
-            let r = normalize(root)
-            return resolved == r || resolved.hasPrefix(r + "/")
+        isUnderAllowedRootNormalized(PathGate.normalize(path))
+    }
+
+    /// Always resolves allowed inventory roots live (no cross-call cache) so post-launch
+    /// symlink relocations cannot bypass protection.
+    static func isUnderAllowedRootNormalized(_ resolved: String) -> Bool {
+        for r in allowedRoots {
+            let nr = PathGate.normalize(r)
+            if PathGate.hasComponentPrefix(resolved, prefix: nr) { return true }
         }
+        return false
     }
 
     public static func normalize(_ path: String) -> String {
-        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        PathGate.normalize(path)
     }
 }

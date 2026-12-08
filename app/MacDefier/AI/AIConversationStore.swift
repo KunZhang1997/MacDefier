@@ -5,7 +5,7 @@ import Foundation
 enum AIConversationStore {
     private static let fileName = "ai_conversation_v1.json"
 
-    private static var fileURL: URL {
+    private static let cachedFileURL: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         #if DEBUG
@@ -15,7 +15,9 @@ enum AIConversationStore {
         #endif
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent(fileName)
-    }
+    }()
+
+    private static var fileURL: URL { cachedFileURL }
 
     struct Snapshot: Codable {
         var messages: [StoredMessage]
@@ -32,6 +34,9 @@ enum AIConversationStore {
         var thinking: String?
         var date: Date
         var isSummary: Bool
+        /// Native structured actions (avoids double JSON encoding/escaping).
+        var actions: [DefierAction]?
+        /// Legacy escaped JSON string kept for backwards-compatible reading only.
         var actionsJSON: String?
     }
 
@@ -42,6 +47,14 @@ enum AIConversationStore {
               let snap = try? JSONDecoder().decode(Snapshot.self, from: data)
         else { return nil }
         return snap
+    }
+
+    static func loadAsync() async -> Snapshot? {
+        await withCheckedContinuation { cont in
+            writeQueue.async {
+                cont.resume(returning: load())
+            }
+        }
     }
 
     /// 只保留最近 N 条：此前会话无上限增长、每条消息全量编码写盘
@@ -60,20 +73,16 @@ enum AIConversationStore {
         let summaryCopy = rollingSummary
         let intensityRaw = intensity.rawValue
         writeQueue.async {
-            let enc = JSONEncoder()
             let stored = trimmed.map { m -> StoredMessage in
-                var actionsJSON: String?
-                if !m.actions.isEmpty, let data = try? enc.encode(m.actions) {
-                    actionsJSON = String(data: data, encoding: .utf8)
-                }
-                return StoredMessage(
+                StoredMessage(
                     id: m.id.uuidString,
                     role: m.role.rawValue,
                     content: m.content,
                     thinking: m.thinking,
                     date: m.date,
                     isSummary: m.isSummary,
-                    actionsJSON: actionsJSON
+                    actions: m.actions.isEmpty ? nil : m.actions,
+                    actionsJSON: nil
                 )
             }
             let snap = Snapshot(
@@ -100,8 +109,8 @@ enum AIConversationStore {
         return snap.messages.compactMap { s in
             guard let role = AIMessage.Role(rawValue: s.role) else { return nil }
             let id = UUID(uuidString: s.id) ?? UUID()
-            var actions: [DefierAction] = []
-            if let js = s.actionsJSON, let data = js.data(using: .utf8),
+            var actions: [DefierAction] = s.actions ?? []
+            if actions.isEmpty, let js = s.actionsJSON, let data = js.data(using: .utf8),
                let decoded = try? dec.decode([DefierAction].self, from: data) {
                 actions = decoded
             }

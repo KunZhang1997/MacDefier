@@ -4,8 +4,7 @@ import AppKit
 import MonitorKit
 
 struct SoftwareView: View {
-    @StateObject private var service = SoftwareService.shared
-    @EnvironmentObject private var monitor: MonitorService
+    @ObservedObject private var service = SoftwareService.shared
     @ObservedObject private var nav = AppNavigator.shared
     @State private var target: InstalledApp?
     @State private var cliTarget: CliTool?
@@ -22,7 +21,7 @@ struct SoftwareView: View {
     @State private var scrollTargetAppID: String?
     @FocusState private var searchFieldFocused: Bool
     @StateObject private var scanAnimation = MDScanAnimationClock()
-    @AppStorage(AppLanguage.storageKey) private var appLanguageRaw = AppLanguage.chinese.rawValue
+    @AppStorage(AppLanguage.storageKey) private var appLanguageRaw = AppLanguage.systemPreferred.rawValue
 
     private var aiConfigured: Bool { SoftwareAIScan.isConfigured }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -192,7 +191,7 @@ struct SoftwareView: View {
     }
 
     private func runInventory(force: Bool = true) {
-        SoftwareAIScan.runInventory(service: service, monitor: monitor, force: force)
+        SoftwareAIScan.runInventory(service: service, monitor: MonitorService.shared, force: force)
     }
 
     private func startCurrentScan() {
@@ -774,9 +773,11 @@ struct SoftwareView: View {
                     cliTarget = tool
                 }
             }
-            if let firstPath = tool.programPaths.first(where: { FileManager.default.fileExists(atPath: $0) }) {
+            if !tool.programPaths.isEmpty {
                 Button {
-                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: firstPath)])
+                    if let firstPath = tool.programPaths.first(where: { FileManager.default.fileExists(atPath: $0) }) {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: firstPath)])
+                    }
                 } label: {
                     Label(L10n.t("diskmap.reveal"), systemImage: "folder")
                 }

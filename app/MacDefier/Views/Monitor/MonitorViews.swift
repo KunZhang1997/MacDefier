@@ -6,7 +6,7 @@ struct MonitorCenterView: View {
     @EnvironmentObject private var monitor: MonitorService
     @ObservedObject private var nav = AppNavigator.shared
     @Binding var selectedTab: MonitorTab
-    @AppStorage(AppLanguage.storageKey) private var appLanguageRaw = AppLanguage.chinese.rawValue
+    @AppStorage(AppLanguage.storageKey) private var appLanguageRaw = AppLanguage.systemPreferred.rawValue
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -806,29 +806,394 @@ struct SingleLineChart: View {
 
 // MARK: - Other panes (keep denser chrome)
 
-// MARK: - Shared process list with native hairlines
+// MARK: - Shared process action runner & expandable family tree
 
-private struct MDTopProcessList<P: Identifiable>: View {
-    let processes: [P]
-    let name: (P) -> String
-    let detail: (P) -> String
-    let value: (P) -> String
-    var pid: ((P) -> Int?)? = nil
-    var customAction: ((P) -> DefierAction?)? = nil
-    var highlight: (P) -> Bool = { _ in false }
+private enum MonitorFamilyPrimaryMetric {
+    case cpu
+    case ram
+    case gpu
+}
+
+private enum MonitorMemberSortMode {
+    case load
+    case age
+}
+
+private struct ExpandableFamilyRowItem: Identifiable {
+    let id: String
+    let name: String
+    let detail: String
+    let value: String
+    let oldestElapsedSeconds: TimeInterval?
+    let rootPID: Int?
+    let customAction: DefierAction?
+    let totalProcessCount: Int
+    let members: [ProcessFamilyMember]
+    let highlight: Bool
+}
+
+@MainActor
+private enum MonitorProcessActionRunner {
+    static func roleLabel(for role: ProcessSubprocessRole) -> String {
+        switch role {
+        case .mainApp: return L10n.t("monitor.proc.role.main_app")
+        case .gpuHelper: return L10n.t("monitor.proc.role.gpu_helper")
+        case .rendererHelper: return L10n.t("monitor.proc.role.renderer")
+        case .extensionOrPlugin: return L10n.t("monitor.proc.role.plugin")
+        case .languageServer: return L10n.t("monitor.proc.role.language_server")
+        case .networkService: return L10n.t("monitor.proc.role.network")
+        case .mediaService: return L10n.t("monitor.proc.role.media")
+        case .utilityHelper: return L10n.t("monitor.proc.role.utility")
+        case .automatedBrowser: return L10n.t("monitor.proc.role.auto_browser")
+        case .backgroundWorker: return L10n.t("monitor.proc.role.background")
+        case .systemService: return L10n.t("monitor.proc.role.system")
+        }
+    }
+
+    static func supportsForceStop(_ action: MonitorDirectProcessAction) -> Bool {
+        switch action {
+        case .resetGPUProcess, .terminateRenderer, .terminateBackgroundProcess:
+            return true
+        case .terminateAutomatedBrowser, .quitApplication:
+            return false
+        }
+    }
+
+    static func inlineActionTitle(for action: MonitorDirectProcessAction, inMemberDrawer: Bool = false) -> String {
+        switch action {
+        case .resetGPUProcess: return L10n.t("monitor.proc.act.reset_gpu")
+        case .terminateRenderer: return inMemberDrawer ? L10n.t("monitor.proc.act.end_bg") : L10n.t("monitor.proc.act.end_renderer")
+        case .terminateAutomatedBrowser, .terminateBackgroundProcess: return L10n.t("monitor.proc.act.end_bg")
+        case .quitApplication: return inMemberDrawer ? L10n.t("monitor.proc.act.quit_app_full") : L10n.t("monitor.proc.act.quit_app")
+        }
+    }
+
+    static func directActionTint(for action: MonitorDirectProcessAction) -> Color? {
+        return nil
+    }
+
+    static func contextActionTitle(for action: MonitorDirectProcessAction) -> String {
+        switch action {
+        case .resetGPUProcess: return L10n.t("diag.act.reset_gpu_process")
+        case .terminateRenderer: return L10n.t("monitor.runaway.clean_single")
+        case .terminateAutomatedBrowser: return L10n.t("diag.act.quit_auto_browser")
+        case .quitApplication: return L10n.t("diag.quit_process")
+        case .terminateBackgroundProcess: return L10n.t("diag.act.terminate_bg_process")
+        }
+    }
+
+    static func contextActionIcon(for action: MonitorDirectProcessAction) -> String {
+        switch action {
+        case .resetGPUProcess: return "arrow.clockwise.circle"
+        default: return "xmark.circle"
+        }
+    }
+
+    /// Re-verifies process identity, shows plain-language confirmation dialog, and dispatches signal.
+    static func confirmAndSignal(
+        _ action: MonitorDirectProcessAction,
+        displayName: String,
+        forceKill: Bool
+    ) -> Bool {
+        let id = action.identity
+        let pidInt = Int(id.pid)
+        let alert = NSAlert()
+        switch action {
+        case .resetGPUProcess:
+            guard RunawaySubprocessExit.validatedGPUHelperIdentity(pid: id.pid, expected: id) != nil else { return false }
+            if forceKill {
+                alert.messageText = L10n.t("monitor.runaway.confirm_gpu_force_title", displayName)
+                alert.informativeText = L10n.t("monitor.runaway.confirm_gpu_force_body", pidInt)
+                alert.addButton(withTitle: L10n.t("monitor.runaway.force_stop"))
+            } else {
+                alert.messageText = L10n.t("monitor.runaway.confirm_gpu_title", displayName)
+                alert.informativeText = L10n.t("monitor.runaway.confirm_gpu_body", pidInt)
+                alert.addButton(withTitle: L10n.t("monitor.runaway.reset_gpu"))
+            }
+        case .terminateRenderer:
+            guard RunawaySubprocessExit.validatedRendererIdentity(pid: id.pid, expected: id) != nil else { return false }
+            if forceKill {
+                alert.messageText = L10n.t("monitor.runaway.confirm_force_title", displayName, 1)
+                alert.informativeText = L10n.t("monitor.runaway.confirm_force_body", String(pidInt))
+                alert.addButton(withTitle: L10n.t("monitor.runaway.force_stop"))
+            } else {
+                alert.messageText = L10n.t("monitor.runaway.confirm_renderers_title", displayName, 1)
+                alert.informativeText = L10n.t("monitor.runaway.confirm_renderers_body", String(pidInt))
+                alert.addButton(withTitle: L10n.t("monitor.runaway.clean_single"))
+            }
+        case .terminateAutomatedBrowser:
+            guard DefierActionGuard.validatedAutomatedBrowserIdentity(pid: pidInt, expected: id) != nil else { return false }
+            alert.messageText = L10n.t("diag.auto_browser.confirm", displayName)
+            alert.informativeText = L10n.t("diag.auto_browser.confirm_body", pidInt)
+            alert.addButton(withTitle: L10n.t("diag.act.quit_auto_browser"))
+        case .quitApplication:
+            guard DefierActionGuard.validatedQuitIdentity(pid: pidInt, expected: id) != nil else { return false }
+            alert.messageText = L10n.t("process.quit_title", displayName)
+            alert.informativeText = L10n.t("process.quit_body")
+            alert.addButton(withTitle: L10n.t("process.quit_action"))
+        case .terminateBackgroundProcess:
+            guard RunawaySubprocessExit.validatedBackgroundProcessIdentity(pid: id.pid, expected: id) != nil else { return false }
+            if forceKill {
+                alert.messageText = L10n.t("monitor.runaway.confirm_bg_force_title", displayName)
+                alert.informativeText = L10n.t("monitor.runaway.confirm_bg_force_body", pidInt)
+                alert.addButton(withTitle: L10n.t("monitor.runaway.force_stop"))
+            } else {
+                alert.messageText = L10n.t("monitor.runaway.confirm_bg_title", displayName)
+                alert.informativeText = L10n.t("monitor.runaway.confirm_bg_body", pidInt)
+                alert.addButton(withTitle: L10n.t("diag.act.terminate_bg_process"))
+            }
+        }
+        alert.addButton(withTitle: L10n.t("common.cancel"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+
+        let sig: Int32 = forceKill ? SIGKILL : SIGTERM
+        let outcome: MonitoredApplicationExit.Result
+        switch action {
+        case .resetGPUProcess:
+            outcome = RunawaySubprocessExit.resetGPUProcess(id, signal: sig)
+        case .terminateRenderer:
+            outcome = RunawaySubprocessExit.terminateRenderer(id, signal: sig)
+        case .terminateAutomatedBrowser:
+            outcome = AutomatedBrowserExit.terminate(id)
+        case .quitApplication:
+            outcome = MonitoredApplicationExit.request(id)
+        case .terminateBackgroundProcess:
+            outcome = RunawaySubprocessExit.terminateBackgroundProcess(id, signal: sig)
+        }
+        return outcome == .requested
+    }
+
+    /// Waits for process exit & fresh telemetry, checking honest GPU recovery when restarting a graphics helper.
+    static func verifyAfterSignal(
+        _ action: MonitorDirectProcessAction,
+        displayName: String,
+        monitor: MonitorService
+    ) async -> (stillAlive: Bool, bannerMessage: String?, isWarning: Bool) {
+        let id = action.identity
+        let pidInt = Int(id.pid)
+        switch action {
+        case .resetGPUProcess:
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            _ = await monitor.refreshAfterProcessAction()
+            let check = MonitorDirectProcessAction.evaluateGPURestartOutcome(
+                originalIdentity: id,
+                originalStillAlive: id.isCurrent(),
+                appPath: id.appPath,
+                topGPU: monitor.snapshot.topGPU,
+                gpuFamilies: monitor.snapshot.gpuFamilies
+            )
+            switch check {
+            case .stillRunning(let pid):
+                return (true, L10n.t("monitor.runaway.gpu_still_running", Int(pid)), true)
+            case .calmedDown:
+                return (false, L10n.t("monitor.runaway.verified_gpu_cleared", displayName, pidInt), false)
+            case .respawnedStillHot(let newPID, let pct):
+                let pctStr = String(format: "%.0f", pct)
+                if let newPID {
+                    return (false, L10n.t("monitor.runaway.gpu_respawned_hot", pidInt, newPID, pctStr), true)
+                }
+                return (false, L10n.t("monitor.runaway.gpu_respawned_hot_family", pidInt, pctStr), true)
+            }
+        case .terminateRenderer, .terminateBackgroundProcess, .terminateAutomatedBrowser, .quitApplication:
+            try? await Task.sleep(nanoseconds: 1_300_000_000)
+            _ = await monitor.refreshAfterProcessAction()
+            return (id.isCurrent(), nil, false)
+        }
+    }
+
+    static func familyDetailText(for fam: ProcessFamilySummary, now: Date = Date()) -> String {
+        let oldestAge = fam.oldestElapsedSeconds(at: now).map { Format.processAge(seconds: $0) }
+        switch fam.kind {
+        case .automatedBrowser:
+            let hint = fam.automationHint ?? "automation"
+            if let oldestAge {
+                return L10n.t("monitor.family.procs_hint_age", fam.processCount, hint, oldestAge)
+            }
+            return L10n.t("monitor.family.procs_hint", fam.processCount, hint)
+        case .iosSimulator:
+            let devs = fam.bootedSimulators.map(\.name).joined(separator: ", ")
+            if devs.isEmpty {
+                if let oldestAge {
+                    return L10n.t("monitor.family.procs_age", fam.processCount, oldestAge)
+                }
+                return L10n.t("monitor.family.procs", fam.processCount)
+            }
+            if let oldestAge {
+                return L10n.t("monitor.family.procs_hint_age", fam.processCount, devs, oldestAge)
+            }
+            return L10n.t("monitor.family.procs_hint", fam.processCount, devs)
+        default:
+            if let oldestAge {
+                return L10n.t("monitor.family.procs_age", fam.processCount, oldestAge)
+            }
+            return L10n.t("monitor.family.procs", fam.processCount)
+        }
+    }
+
+    static func familyDisplayName(for fam: ProcessFamilySummary) -> String {
+        switch fam.kind {
+        case .automatedBrowser:
+            return L10n.t("monitor.family.auto_browser", fam.name)
+        case .iosSimulator:
+            return L10n.t("monitor.family.ios_sim")
+        default:
+            return fam.name
+        }
+    }
+
+    static func familyCustomAction(for fam: ProcessFamilySummary) -> DefierAction? {
+        switch fam.kind {
+        case .automatedBrowser:
+            guard let rpid = fam.rootPID else { return nil }
+            return DefierAction(
+                kind: .quitAutomatedBrowser,
+                title: L10n.t("diag.act.quit_auto_browser"),
+                processPID: rpid,
+                processName: fam.name,
+                processIdentity: fam.rootIdentity
+            )
+        case .iosSimulator:
+            guard fam.hasActiveSimulatedOS || !fam.bootedSimulators.isEmpty else { return nil }
+            return DefierAction(
+                kind: .shutdownSimulators,
+                title: L10n.t("diag.act.shutdown_sim")
+            )
+        default:
+            return nil
+        }
+    }
+}
+
+private struct MDExpandableFamilyList: View {
+    let items: [ExpandableFamilyRowItem]
+    let primaryMetric: MonitorFamilyPrimaryMetric
+
+    @State private var expandedIDs: Set<String> = []
+    @State private var sortModeByFamily: [String: MonitorMemberSortMode] = [:]
+    @State private var resolvedRootActions: [Int: MonitorDirectProcessAction] = [:]
+    @State private var stubbornRunIDs: Set<String> = []
+    @State private var actingPID: Int?
+    @State private var bannerMessage: String?
+    @State private var bannerIsWarning = false
+    @State private var clearBannerTask: Task<Void, Never>?
+
+    private var rootPIDTaskKey: String {
+        items.compactMap { item in
+            guard let v = item.rootPID, v > 0 else { return nil }
+            return String(v)
+        }.joined(separator: ",")
+    }
+
+    private var hasAnyRootAction: Bool {
+        items.contains { item in
+            if item.customAction != nil { return true }
+            if let rpid = item.rootPID, rpid > 0, resolvedRootActions[rpid] != nil { return true }
+            return false
+        }
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ForEach(Array(processes.enumerated()), id: \.element.id) { idx, p in
-                let procName = name(p)
-                let procPID = pid?(p).flatMap { $0 > 0 ? $0 : nil }
-                MDProcessRow(name: procName, detail: detail(p), value: value(p))
+        let showRootActionColumn = hasAnyRootAction
+        VStack(alignment: .leading, spacing: 0) {
+            if let msg = bannerMessage, !msg.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: bannerIsWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(bannerIsWarning ? MDTheme.warning : MDTheme.success)
+                        .padding(.top, 1)
+                    Text(msg)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(MDTheme.label)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button {
+                        clearBannerTask?.cancel()
+                        bannerMessage = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(MDTheme.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.t("common.clear"))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    MDTheme.surfaceInset,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(MDTheme.subtleBorder, lineWidth: 0.5)
+                )
+                .padding(.bottom, 8)
+            }
+
+            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                let canExpand = !item.members.isEmpty && (item.totalProcessCount > 1 || item.members.count > 1)
+                let isExpanded = canExpand && expandedIDs.contains(item.id)
+                let directRoot = (item.customAction == nil) ? item.rootPID.flatMap { resolvedRootActions[$0] } : nil
+
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 6) {
+                        Group {
+                            if canExpand {
+                                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(MDTheme.tertiary)
+                                    .frame(width: 14, height: 14)
+                            } else {
+                                Color.clear.frame(width: 14, height: 14)
+                            }
+                        }
+
+                        MDProcessRow(name: item.name, detail: item.detail, value: item.value)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                guard canExpand else { return }
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    if expandedIDs.contains(item.id) {
+                                        expandedIDs.remove(item.id)
+                                    } else {
+                                        expandedIDs.insert(item.id)
+                                    }
+                                }
+                            }
+
+                        if showRootActionColumn {
+                            actionButtonSlot(
+                                special: item.customAction,
+                                direct: directRoot,
+                                displayName: item.name,
+                                inMemberDrawer: false
+                            )
+                            .frame(minWidth: 96, alignment: .trailing)
+                        }
+                    }
                     .padding(.horizontal, 4)
-                    .background(highlight(p) ? MDTheme.surfaceSelected : Color.clear,
+                    .background(item.highlight ? MDTheme.surfaceSelected : Color.clear,
                                 in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .mdRowHover(cornerRadius: 6)
                     .contextMenu {
-                        if let special = customAction?(p) {
+                        if canExpand {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    if expandedIDs.contains(item.id) {
+                                        expandedIDs.remove(item.id)
+                                    } else {
+                                        expandedIDs.insert(item.id)
+                                    }
+                                }
+                            } label: {
+                                Label(
+                                    isExpanded ? L10n.t("common.collapse") : L10n.t("common.expand"),
+                                    systemImage: isExpanded ? "chevron.up" : "chevron.down"
+                                )
+                            }
+                            Divider()
+                        }
+                        if let special = item.customAction {
                             Button {
                                 AppNavigator.shared.handle(special)
                             } label: {
@@ -836,8 +1201,8 @@ private struct MDTopProcessList<P: Identifiable>: View {
                             }
                             Divider()
                         }
-                        if let procPID {
-                            if let pid32 = pid_t(exactly: procPID),
+                        if let rpid = item.rootPID {
+                            if let pid32 = pid_t(exactly: rpid),
                                let app = NSRunningApplication(processIdentifier: pid32),
                                let bundleURL = app.bundleURL {
                                 Button {
@@ -849,46 +1214,674 @@ private struct MDTopProcessList<P: Identifiable>: View {
                                     AppNavigator.shared.focusSoftware(
                                         path: bundleURL.path,
                                         bundleID: app.bundleIdentifier,
-                                        name: app.localizedName ?? procName
+                                        name: app.localizedName ?? item.name
                                     )
                                 } label: {
                                     Label(L10n.t("history.software"), systemImage: "square.grid.2x2")
                                 }
                             }
-                            if customAction?(p) == nil, DefierActionGuard.isSafeToQuit(pid: procPID) {
+                            if let directRoot {
                                 Button {
-                                    AppNavigator.shared.handle(
-                                        DefierAction(
-                                            kind: .quitProcess,
-                                            title: procName,
-                                            detail: "PID \(procPID)",
-                                            processPID: procPID
-                                        )
-                                    )
+                                    runDirectAction(directRoot, displayName: item.name, forceKill: false)
                                 } label: {
-                                    Label(L10n.t("diag.quit_process"), systemImage: "xmark.circle")
+                                    Label(
+                                        MonitorProcessActionRunner.contextActionTitle(for: directRoot),
+                                        systemImage: MonitorProcessActionRunner.contextActionIcon(for: directRoot)
+                                    )
+                                }
+                                if MonitorProcessActionRunner.supportsForceStop(directRoot) {
+                                    Button {
+                                        runDirectAction(directRoot, displayName: item.name, forceKill: true)
+                                    } label: {
+                                        Label(L10n.t("monitor.proc.act.force_stop"), systemImage: "bolt.slash")
+                                    }
                                 }
                             }
                             Divider()
                             Button {
                                 NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString("\(procName) (PID \(procPID))", forType: .string)
+                                NSPasteboard.general.setString("\(item.name) (PID \(rpid))", forType: .string)
                             } label: {
                                 Label(L10n.t("context.copy_pid"), systemImage: "doc.on.doc")
                             }
-                        } else {
-                            Button {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(procName, forType: .string)
-                            } label: {
-                                Label(L10n.t("chat.copy"), systemImage: "doc.on.doc")
-                            }
                         }
                     }
-                if idx < processes.count - 1 {
-                    MDRowSeparator(leading: 38)
+
+                    if isExpanded {
+                        expandedDrawer(for: item)
+                            .padding(.leading, 18)
+                            .padding(.trailing, 4)
+                            .padding(.top, 4)
+                            .padding(.bottom, 8)
+                    }
+                }
+
+                if idx < items.count - 1 {
+                    MDRowSeparator(leading: 24)
                 }
             }
+        }
+        .task(id: rootPIDTaskKey) {
+            var uniquePIDs: [Int] = []
+            var seen = Set<Int>()
+            for item in items {
+                if let v = item.rootPID, v > 1, seen.insert(v).inserted {
+                    uniquePIDs.append(v)
+                }
+            }
+            guard !uniquePIDs.isEmpty else {
+                resolvedRootActions = [:]
+                return
+            }
+            let resolved = await Task.detached(priority: .utility) { () -> [Int: MonitorDirectProcessAction] in
+                var map: [Int: MonitorDirectProcessAction] = [:]
+                map.reserveCapacity(uniquePIDs.count)
+                for p in uniquePIDs {
+                    if Task.isCancelled { break }
+                    if let pid32 = Int32(exactly: p),
+                       let action = MonitorDirectProcessAction.resolve(pid: pid32) {
+                        map[p] = action
+                    }
+                }
+                return map
+            }.value
+            guard !Task.isCancelled else { return }
+            resolvedRootActions = resolved
+        }
+        .onDisappear {
+            clearBannerTask?.cancel()
+        }
+    }
+
+    private func expandedDrawer(for item: ExpandableFamilyRowItem) -> some View {
+        let sortMode = sortModeByFamily[item.id] ?? .load
+        let sortedMembers = sortMembers(item.members, mode: sortMode)
+        let summaryText = item.totalProcessCount > item.members.count
+            ? L10n.t("monitor.family.members_summary", item.members.count, item.totalProcessCount)
+            : L10n.t("monitor.family.members_all", item.members.count)
+
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(summaryText)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(MDTheme.tertiary)
+                Spacer(minLength: 8)
+                HStack(spacing: 2) {
+                    sortPill(title: L10n.t("monitor.family.sort_load"), active: sortMode == .load) {
+                        sortModeByFamily[item.id] = .load
+                    }
+                    sortPill(title: L10n.t("monitor.family.sort_age"), active: sortMode == .age) {
+                        sortModeByFamily[item.id] = .age
+                    }
+                }
+                .padding(2)
+                .background(MDTheme.surface.opacity(0.6), in: Capsule())
+                .overlay(Capsule().strokeBorder(MDTheme.subtleBorder, lineWidth: 0.5))
+            }
+            .padding(.bottom, 2)
+
+            VStack(spacing: 0) {
+                ForEach(Array(sortedMembers.enumerated()), id: \.element.id) { mIdx, member in
+                    memberRow(member, appName: item.name)
+                    if mIdx < sortedMembers.count - 1 {
+                        MDRowSeparator(leading: 6)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(MDTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func sortPill(title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 10.5, weight: active ? .semibold : .regular))
+                .foregroundStyle(active ? MDTheme.label : MDTheme.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2.5)
+                .background(
+                    active ? MDTheme.surface : Color.clear,
+                    in: Capsule()
+                )
+                .overlay {
+                    if active {
+                        Capsule().strokeBorder(MDTheme.subtleBorder, lineWidth: 0.5)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func memberRow(_ member: ProcessFamilyMember, appName: String) -> some View {
+        let elapsed = member.elapsedSeconds()
+        let ageStr = member.startSeconds > 0 ? Format.processAge(seconds: elapsed) : nil
+        let isLongRunning = member.startSeconds > 0 && Format.isLongRunningProcess(seconds: elapsed)
+        let roleTagTone: MDTag.Tone = .neutral
+
+        return HStack(spacing: 8) {
+            MDTag(text: MonitorProcessActionRunner.roleLabel(for: member.role), tone: roleTagTone)
+
+            Text("PID \(member.pid)")
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .foregroundStyle(MDTheme.label)
+                .lineLimit(1)
+
+            if let ageStr {
+                Text(L10n.t("monitor.proc.age", ageStr))
+                    .font(.system(size: 11, weight: isLongRunning ? .medium : .regular).monospacedDigit())
+                    .foregroundStyle(isLongRunning ? MDTheme.secondary : MDTheme.tertiary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            Text(memberMetricsText(member))
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .foregroundStyle(member.gpuUsage >= 50 || member.cpuUsage >= 80 ? MDTheme.warning : MDTheme.secondary)
+                .lineLimit(1)
+
+            actionButtonSlot(
+                special: nil,
+                direct: member.directAction,
+                displayName: appName,
+                inMemberDrawer: true
+            )
+            .frame(minWidth: 74, alignment: .trailing)
+        }
+        .padding(.vertical, 4)
+        .contextMenu {
+            if let direct = member.directAction {
+                Button {
+                    runDirectAction(direct, displayName: appName, forceKill: false)
+                } label: {
+                    Label(
+                        MonitorProcessActionRunner.contextActionTitle(for: direct),
+                        systemImage: MonitorProcessActionRunner.contextActionIcon(for: direct)
+                    )
+                }
+                if MonitorProcessActionRunner.supportsForceStop(direct) {
+                    Button {
+                        runDirectAction(direct, displayName: appName, forceKill: true)
+                    } label: {
+                        Label(L10n.t("monitor.proc.act.force_stop"), systemImage: "bolt.slash")
+                    }
+                }
+                Divider()
+            }
+            if let revealPath = member.identity?.appPath ?? member.identity?.executable {
+                Button {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: revealPath)])
+                } label: {
+                    Label(L10n.t("diskmap.reveal"), systemImage: "folder")
+                }
+            }
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString("\(appName) · \(MonitorProcessActionRunner.roleLabel(for: member.role)) (PID \(member.pid))", forType: .string)
+            } label: {
+                Label(L10n.t("context.copy_pid"), systemImage: "doc.on.doc")
+            }
+        }
+    }
+
+    private func memberMetricsText(_ m: ProcessFamilyMember) -> String {
+        var parts: [String] = []
+        if m.gpuUsage >= 0.5 {
+            parts.append(String(format: "%.0f%% GPU", m.gpuUsage))
+        }
+        if m.cpuUsage >= 0.5 || (parts.isEmpty && primaryMetric == .cpu) {
+            parts.append(String(format: "%.1f%% CPU", m.cpuUsage))
+        }
+        if m.footprintBytes > 0 {
+            parts.append(Format.memoryBytes(m.footprintBytes))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func sortMembers(_ members: [ProcessFamilyMember], mode: MonitorMemberSortMode) -> [ProcessFamilyMember] {
+        switch mode {
+        case .age:
+            return members.sorted { a, b in
+                let sa = a.startSeconds > 0 ? a.startSeconds : UInt64.max
+                let sb = b.startSeconds > 0 ? b.startSeconds : UInt64.max
+                if sa != sb { return sa < sb }
+                let loadA = a.gpuUsage * 2 + a.cpuUsage
+                let loadB = b.gpuUsage * 2 + b.cpuUsage
+                if loadA != loadB { return loadA > loadB }
+                return a.footprintBytes > b.footprintBytes
+            }
+        case .load:
+            return members.sorted { a, b in
+                switch primaryMetric {
+                case .gpu:
+                    if a.gpuUsage != b.gpuUsage { return a.gpuUsage > b.gpuUsage }
+                    if a.cpuUsage != b.cpuUsage { return a.cpuUsage > b.cpuUsage }
+                    if a.footprintBytes != b.footprintBytes { return a.footprintBytes > b.footprintBytes }
+                case .cpu:
+                    if a.cpuUsage != b.cpuUsage { return a.cpuUsage > b.cpuUsage }
+                    if a.gpuUsage != b.gpuUsage { return a.gpuUsage > b.gpuUsage }
+                    if a.footprintBytes != b.footprintBytes { return a.footprintBytes > b.footprintBytes }
+                case .ram:
+                    if a.footprintBytes != b.footprintBytes { return a.footprintBytes > b.footprintBytes }
+                    if a.cpuUsage != b.cpuUsage { return a.cpuUsage > b.cpuUsage }
+                }
+                return a.pid < b.pid
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func actionButtonSlot(
+        special: DefierAction?,
+        direct: MonitorDirectProcessAction?,
+        displayName: String,
+        inMemberDrawer: Bool
+    ) -> some View {
+        if let special {
+            Button(special.buttonLabel) {
+                AppNavigator.shared.handle(special)
+            }
+            .buttonStyle(.bordered)
+            .tint(nil)
+            .controlSize(.mini)
+            .fixedSize()
+        } else if let direct {
+            let pidInt = Int(direct.identity.pid)
+            let isStubborn = MonitorProcessActionRunner.supportsForceStop(direct) && stubbornRunIDs.contains(direct.identity.id)
+            let isBusy = actingPID == pidInt
+            if isStubborn {
+                Button(L10n.t("monitor.proc.act.force_stop")) {
+                    runDirectAction(direct, displayName: displayName, forceKill: true)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(MDTheme.danger)
+                .controlSize(.mini)
+                .fixedSize()
+                .disabled(isBusy)
+            } else {
+                Button(MonitorProcessActionRunner.inlineActionTitle(for: direct, inMemberDrawer: inMemberDrawer)) {
+                    runDirectAction(direct, displayName: displayName, forceKill: false)
+                }
+                .buttonStyle(.bordered)
+                .tint(nil)
+                .controlSize(.mini)
+                .fixedSize()
+                .disabled(isBusy)
+            }
+        } else {
+            Color.clear.frame(width: 1, height: 1)
+        }
+    }
+
+    private func runDirectAction(_ action: MonitorDirectProcessAction, displayName: String, forceKill: Bool) {
+        guard actingPID == nil else { return }
+        guard MonitorProcessActionRunner.confirmAndSignal(action, displayName: displayName, forceKill: forceKill) else {
+            return
+        }
+        let id = action.identity
+        let pidInt = Int(id.pid)
+        actingPID = pidInt
+        clearBannerTask?.cancel()
+        if case .resetGPUProcess = action {
+            bannerIsWarning = false
+            bannerMessage = L10n.t("monitor.runaway.sent_gpu", displayName, pidInt)
+        }
+        Task { @MainActor in
+            let result = await MonitorProcessActionRunner.verifyAfterSignal(
+                action,
+                displayName: displayName,
+                monitor: MonitorService.shared
+            )
+            if result.stillAlive {
+                if MonitorProcessActionRunner.supportsForceStop(action) {
+                    stubbornRunIDs.insert(id.id)
+                }
+            } else {
+                stubbornRunIDs.remove(id.id)
+                resolvedRootActions.removeValue(forKey: pidInt)
+            }
+            if let msg = result.bannerMessage {
+                bannerIsWarning = result.isWarning
+                bannerMessage = msg
+                if !result.isWarning {
+                    clearBannerTask?.cancel()
+                    clearBannerTask = Task {
+                        try? await Task.sleep(nanoseconds: 10_000_000_000)
+                        guard !Task.isCancelled else { return }
+                        if !bannerIsWarning { bannerMessage = nil }
+                    }
+                }
+            }
+            actingPID = nil
+        }
+    }
+}
+
+// MARK: - Shared process list with native hairlines
+
+private struct MDTopProcessList<P: Identifiable>: View {
+    let processes: [P]
+    let name: (P) -> String
+    let detail: (P) -> String
+    let value: (P) -> String
+    var pid: ((P) -> Int?)? = nil
+    var ageSeconds: ((P) -> TimeInterval?)? = nil
+    var customAction: ((P) -> DefierAction?)? = nil
+    var highlight: (P) -> Bool = { _ in false }
+
+    @State private var resolvedActions: [Int: MonitorDirectProcessAction] = [:]
+    @State private var stubbornRunIDs: Set<String> = []
+    @State private var actingPID: Int?
+    @State private var bannerMessage: String?
+    @State private var bannerIsWarning = false
+    @State private var clearBannerTask: Task<Void, Never>?
+
+    private var pidTaskKey: String {
+        guard let pid else { return "" }
+        return processes.compactMap { p in
+            guard let v = pid(p), v > 0 else { return nil }
+            return String(v)
+        }.joined(separator: ",")
+    }
+
+    private var hasAnyInlineAction: Bool {
+        processes.contains { p in
+            if customAction?(p) != nil { return true }
+            if let procPID = pid?(p), procPID > 0, resolvedActions[procPID] != nil { return true }
+            return false
+        }
+    }
+
+    var body: some View {
+        let showActionColumn = hasAnyInlineAction
+        VStack(alignment: .leading, spacing: 0) {
+            if let msg = bannerMessage, !msg.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: bannerIsWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(bannerIsWarning ? MDTheme.warning : MDTheme.success)
+                        .padding(.top, 1)
+                    Text(msg)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(MDTheme.label)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button {
+                        clearBannerTask?.cancel()
+                        bannerMessage = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(MDTheme.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.t("common.clear"))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    MDTheme.surfaceInset,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(MDTheme.subtleBorder, lineWidth: 0.5)
+                )
+                .padding(.bottom, 8)
+            }
+
+            ForEach(Array(processes.enumerated()), id: \.element.id) { idx, p in
+                let procName = name(p)
+                let procPID = pid?(p).flatMap { $0 > 0 ? $0 : nil }
+                let special = customAction?(p)
+                let direct = (special == nil) ? procPID.flatMap { resolvedActions[$0] } : nil
+                let elapsed = ageSeconds?(p)
+                let isLongRunning = elapsed.map { Format.isLongRunningProcess(seconds: $0) } ?? false
+
+                HStack(spacing: 10) {
+                    HStack(spacing: 8) {
+                        Text(procName)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(MDTheme.label)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        HStack(spacing: 4) {
+                            let det = detail(p)
+                            if !det.isEmpty {
+                                Text(det)
+                                    .font(.system(size: 11).monospacedDigit())
+                                    .foregroundStyle(MDTheme.tertiary)
+                                    .lineLimit(1)
+                            }
+                            if let elapsed {
+                                if !det.isEmpty {
+                                    Text("·")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(MDTheme.tertiary)
+                                }
+                                Text(L10n.t("monitor.proc.age", Format.processAge(seconds: elapsed)))
+                                    .font(.system(size: 11, weight: isLongRunning ? .medium : .regular).monospacedDigit())
+                                    .foregroundStyle(isLongRunning ? MDTheme.secondary : MDTheme.tertiary)
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        Text(value(p))
+                            .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(MDTheme.label)
+                            .lineLimit(1)
+                            .frame(minWidth: 64, alignment: .trailing)
+                    }
+                    .padding(.vertical, 5)
+
+                    if showActionColumn {
+                        inlineActionSlot(special: special, direct: direct, procName: procName, procPID: procPID)
+                            .frame(minWidth: 96, alignment: .trailing)
+                    }
+                }
+                .padding(.horizontal, 4)
+                .background(highlight(p) ? MDTheme.surfaceSelected : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .mdRowHover(cornerRadius: 6)
+                .contextMenu {
+                    if let special {
+                        Button {
+                            AppNavigator.shared.handle(special)
+                        } label: {
+                            Label(special.buttonLabel, systemImage: "xmark.circle")
+                        }
+                        Divider()
+                    }
+                    if let procPID {
+                        if let pid32 = pid_t(exactly: procPID),
+                           let app = NSRunningApplication(processIdentifier: pid32),
+                           let bundleURL = app.bundleURL {
+                            Button {
+                                NSWorkspace.shared.activateFileViewerSelecting([bundleURL])
+                            } label: {
+                                Label(L10n.t("diskmap.reveal"), systemImage: "folder")
+                            }
+                            Button {
+                                AppNavigator.shared.focusSoftware(
+                                    path: bundleURL.path,
+                                    bundleID: app.bundleIdentifier,
+                                    name: app.localizedName ?? procName
+                                )
+                            } label: {
+                                Label(L10n.t("history.software"), systemImage: "square.grid.2x2")
+                            }
+                        } else if let revealPath = direct?.identity.appPath ?? direct?.identity.executable {
+                            Button {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: revealPath)])
+                            } label: {
+                                Label(L10n.t("diskmap.reveal"), systemImage: "folder")
+                            }
+                        }
+                        if let direct {
+                            Button {
+                                performDirectAction(direct, displayName: procName, forceKill: false)
+                            } label: {
+                                Label(
+                                    MonitorProcessActionRunner.contextActionTitle(for: direct),
+                                    systemImage: MonitorProcessActionRunner.contextActionIcon(for: direct)
+                                )
+                            }
+                            if MonitorProcessActionRunner.supportsForceStop(direct) {
+                                Button {
+                                    performDirectAction(direct, displayName: procName, forceKill: true)
+                                } label: {
+                                    Label(L10n.t("monitor.proc.act.force_stop"), systemImage: "bolt.slash")
+                                }
+                            }
+                        }
+                        Divider()
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString("\(procName) (PID \(procPID))", forType: .string)
+                        } label: {
+                            Label(L10n.t("context.copy_pid"), systemImage: "doc.on.doc")
+                        }
+                    } else {
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(procName, forType: .string)
+                        } label: {
+                            Label(L10n.t("chat.copy"), systemImage: "doc.on.doc")
+                        }
+                    }
+                }
+                if idx < processes.count - 1 {
+                    MDRowSeparator(leading: 4)
+                }
+            }
+        }
+        .task(id: pidTaskKey) {
+            guard let pid else {
+                resolvedActions = [:]
+                return
+            }
+            var uniquePIDs: [Int] = []
+            var seen = Set<Int>()
+            for p in processes {
+                if let v = pid(p), v > 1, seen.insert(v).inserted {
+                    uniquePIDs.append(v)
+                }
+            }
+            guard !uniquePIDs.isEmpty else {
+                resolvedActions = [:]
+                return
+            }
+            let resolved = await Task.detached(priority: .utility) { () -> [Int: MonitorDirectProcessAction] in
+                var map: [Int: MonitorDirectProcessAction] = [:]
+                map.reserveCapacity(uniquePIDs.count)
+                for p in uniquePIDs {
+                    if Task.isCancelled { break }
+                    if let pid32 = Int32(exactly: p),
+                       let action = MonitorDirectProcessAction.resolve(pid: pid32) {
+                        map[p] = action
+                    }
+                }
+                return map
+            }.value
+            guard !Task.isCancelled else { return }
+            resolvedActions = resolved
+            let activeIDs = Set(resolved.values.map { $0.identity.id })
+            stubbornRunIDs = stubbornRunIDs.intersection(activeIDs)
+        }
+        .onDisappear {
+            clearBannerTask?.cancel()
+        }
+    }
+
+    @ViewBuilder
+    private func inlineActionSlot(
+        special: DefierAction?,
+        direct: MonitorDirectProcessAction?,
+        procName: String,
+        procPID: Int?
+    ) -> some View {
+        if let special {
+            Button(special.buttonLabel) {
+                AppNavigator.shared.handle(special)
+            }
+            .buttonStyle(.bordered)
+            .tint(nil)
+            .controlSize(.mini)
+            .fixedSize()
+        } else if let direct, let procPID {
+            let isStubborn = MonitorProcessActionRunner.supportsForceStop(direct) && stubbornRunIDs.contains(direct.identity.id)
+            let isBusy = actingPID == procPID
+            if isStubborn {
+                Button(L10n.t("monitor.proc.act.force_stop")) {
+                    performDirectAction(direct, displayName: procName, forceKill: true)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(MDTheme.danger)
+                .controlSize(.mini)
+                .fixedSize()
+                .disabled(isBusy)
+            } else {
+                Button(MonitorProcessActionRunner.inlineActionTitle(for: direct)) {
+                    performDirectAction(direct, displayName: procName, forceKill: false)
+                }
+                .buttonStyle(.bordered)
+                .tint(nil)
+                .controlSize(.mini)
+                .fixedSize()
+                .disabled(isBusy)
+            }
+        } else {
+            Color.clear.frame(width: 1, height: 1)
+        }
+    }
+
+    private func performDirectAction(
+        _ action: MonitorDirectProcessAction,
+        displayName: String,
+        forceKill: Bool
+    ) {
+        guard actingPID == nil else { return }
+        guard MonitorProcessActionRunner.confirmAndSignal(action, displayName: displayName, forceKill: forceKill) else {
+            return
+        }
+        let id = action.identity
+        let pidInt = Int(id.pid)
+        actingPID = pidInt
+        clearBannerTask?.cancel()
+        if case .resetGPUProcess = action {
+            bannerIsWarning = false
+            bannerMessage = L10n.t("monitor.runaway.sent_gpu", displayName, pidInt)
+        }
+        Task { @MainActor in
+            let result = await MonitorProcessActionRunner.verifyAfterSignal(
+                action,
+                displayName: displayName,
+                monitor: MonitorService.shared
+            )
+            if result.stillAlive {
+                if MonitorProcessActionRunner.supportsForceStop(action) {
+                    stubbornRunIDs.insert(id.id)
+                }
+            } else {
+                stubbornRunIDs.remove(id.id)
+                resolvedActions.removeValue(forKey: pidInt)
+            }
+            if let msg = result.bannerMessage {
+                bannerIsWarning = result.isWarning
+                bannerMessage = msg
+                if !result.isWarning {
+                    clearBannerTask?.cancel()
+                    clearBannerTask = Task {
+                        try? await Task.sleep(nanoseconds: 10_000_000_000)
+                        guard !Task.isCancelled else { return }
+                        if !bannerIsWarning { bannerMessage = nil }
+                    }
+                }
+            }
+            actingPID = nil
         }
     }
 }
@@ -926,13 +1919,16 @@ struct MonitorDashboardPane: View {
             // 0) 状态一句：规则秒出；配 AI 可润色（AI 盘点）
             dashStatusStrip
 
-            // 1) KPI 四卡 — 点击直达对应监控详情页
+            // 0.5) 疑似失控空转进程（仅在检测到久烧高 CPU 且几乎无磁盘产出时显示）
+            MonitorRunawayProcessesCard()
+
+            // 1) KPI 四卡 — 点击直达对应监控详情页（健康态自然绿，仅高负载转暖琥珀/红）
             HStack(alignment: .top, spacing: 12) {
                 dashKPI(
                     "CPU",
                     Format.percent(cpu?.totalUsage),
                     cpu?.totalUsage,
-                    MDTheme.chart1,
+                    kpiMeterTint(cpu?.totalUsage),
                     footer: cpuFooter,
                     tab: .cpu
                 )
@@ -940,7 +1936,7 @@ struct MonitorDashboardPane: View {
                     "GPU",
                     s.gpus.first?.utilization.map { Format.percent($0) } ?? "—",
                     s.gpus.first?.utilization,
-                    MDTheme.chart3,
+                    kpiMeterTint(s.gpus.first?.utilization),
                     footer: gpuFooter,
                     tab: .gpu
                 )
@@ -948,7 +1944,7 @@ struct MonitorDashboardPane: View {
                     L10n.t("diag.kpi.memory"),
                     ramValueLabel,
                     ram?.usage,
-                    MDTheme.chart2,
+                    kpiMeterTint(ram?.usage),
                     footer: ramFooter,
                     tab: .ram
                 )
@@ -956,7 +1952,7 @@ struct MonitorDashboardPane: View {
                     L10n.t("monitor.kpi.disk_used"),
                     diskValueLabel,
                     systemDisk?.usage,
-                    MDTheme.chart3,
+                    kpiMeterTint(systemDisk?.usage, warnAt: 0.85, highAt: 0.93),
                     footer: diskFooter,
                     tab: .disk
                 )
@@ -979,17 +1975,17 @@ struct MonitorDashboardPane: View {
                     HStack {
                         MDSectionTitle(title: L10n.t("monitor.top_cpu"), meta: L10n.t("monitor.top_by_cpu"))
                         Button(L10n.t("monitor.tab.cpu")) { onSelectTab(.cpu) }
-                            .buttonStyle(.borderless)
-                            .controlSize(.small)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(MDTheme.accent)
+                            .buttonStyle(.bordered)
+                            .tint(nil)
+                            .controlSize(.mini)
                     }
                     MDTopProcessList(
                         processes: Array(s.topCPU.prefix(8)),
                         name: { $0.name },
                         detail: { "PID \($0.pid)" },
                         value: { String(format: "%.1f%%", $0.usage) },
-                        pid: { $0.pid }
+                        pid: { $0.pid },
+                        ageSeconds: { $0.identity.flatMap { $0.startSeconds > 0 ? $0.elapsedSeconds() : nil } }
                     )
                 }
             }
@@ -1058,11 +2054,17 @@ struct MonitorDashboardPane: View {
     }
 
     private var gpuFooter: String {
-        if let m = s.gpus.first?.model, !m.isEmpty {
-            if let u = s.gpus.first?.utilization {
-                return u < 0.05 ? L10n.t("monitor.kpi.idle", m) : m
+        if let g = s.gpus.first, !g.model.isEmpty {
+            let label: String
+            if let cores = g.cores, cores > 0 {
+                label = "\(g.model) · \(L10n.t("monitor.gpu.cores_value", cores))"
+            } else {
+                label = g.model
             }
-            return L10n.t("monitor.kpi.util_na", m)
+            if let u = g.utilization {
+                return u < 0.05 ? L10n.t("monitor.kpi.idle", label) : label
+            }
+            return L10n.t("monitor.kpi.util_na", label)
         }
         return s.host.gpuCoreLabel == "—" ? L10n.t("monitor.kpi.gpu_enum") : s.host.gpuCoreLabel
     }
@@ -1227,17 +2229,12 @@ struct MonitorDashboardPane: View {
 
                 HStack {
                     Spacer(minLength: 8)
-                    Button {
+                    Button(L10n.t("monitor.ip.open_network")) {
                         onOpenNetwork()
-                    } label: {
-                        Text(L10n.t("monitor.ip.open_network"))
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(MDTheme.accent)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(MDTheme.accent.opacity(0.12), in: Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.bordered)
+                    .tint(nil)
+                    .controlSize(.small)
                 }
                 .padding(.top, 12)
             }
@@ -1299,6 +2296,13 @@ struct MonitorDashboardPane: View {
         .padding(.vertical, 8)
     }
 
+    private func kpiMeterTint(_ usage: Double?, warnAt: Double = 0.78, highAt: Double = 0.92) -> Color {
+        guard let usage, usage.isFinite else { return MDTheme.meterSubtle }
+        if usage >= highAt { return MDTheme.danger }
+        if usage >= warnAt { return MDTheme.warning }
+        return MDTheme.success
+    }
+
     private func dashKPI(_ title: String, _ value: String, _ progress: Double?, _ tint: Color, footer: String, tab: MonitorTab) -> some View {
         let isHovered = hoveredKPI == tab
         return Button {
@@ -1313,7 +2317,7 @@ struct MonitorDashboardPane: View {
                         Spacer(minLength: 4)
                         Image(systemName: "chevron.right")
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(isHovered ? MDTheme.accent : MDTheme.tertiary)
+                            .foregroundStyle(isHovered ? MDTheme.label : MDTheme.tertiary)
                     }
                     Text(value)
                         .font(.system(size: 18, weight: .semibold).monospacedDigit())
@@ -1337,7 +2341,7 @@ struct MonitorDashboardPane: View {
             .overlay {
                 if isHovered {
                     RoundedRectangle(cornerRadius: MDTheme.radiusCard, style: .continuous)
-                        .strokeBorder(MDTheme.accent.opacity(0.35), lineWidth: 1)
+                        .strokeBorder(MDTheme.border, lineWidth: 1)
                 }
             }
             .contentShape(RoundedRectangle(cornerRadius: MDTheme.radiusCard, style: .continuous))
@@ -1359,8 +2363,22 @@ struct MonitorCPUPane: View {
     @State private var coreGridColumns = 4
     private var cpu: CPULoad? { monitor.snapshot.cpuIsFresh() ? monitor.snapshot.cpu : nil }
 
+    private var cpuFamilies: [ProcessFamilySummary] {
+        guard monitor.snapshot.processFamiliesAreFresh() else { return [] }
+        return monitor.snapshot.processFamilies
+            .filter { $0.cpuUsage >= 0.5 }
+            .sorted {
+                if $0.cpuUsage != $1.cpuUsage { return $0.cpuUsage > $1.cpuUsage }
+                return $0.footprintBytes > $1.footprintBytes
+            }
+            .prefix(10)
+            .map { $0 }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            MonitorRunawayProcessesCard()
+
             MDEqualSplit {
                 MDCard(fillHeight: true) {
                     VStack(alignment: .leading, spacing: 12) {
@@ -1416,15 +2434,40 @@ struct MonitorCPUPane: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
             }
+            if !cpuFamilies.isEmpty {
+                MDCard {
+                    VStack(alignment: .leading, spacing: 8) {
+                        MDSectionTitle(title: L10n.t("monitor.cpu.families"), meta: L10n.t("monitor.cpu.families_meta"))
+                        MDExpandableFamilyList(
+                            items: cpuFamilies.map { fam in
+                                ExpandableFamilyRowItem(
+                                    id: fam.id,
+                                    name: MonitorProcessActionRunner.familyDisplayName(for: fam),
+                                    detail: MonitorProcessActionRunner.familyDetailText(for: fam),
+                                    value: String(format: "%.1f%%", fam.cpuUsage),
+                                    oldestElapsedSeconds: fam.oldestElapsedSeconds(),
+                                    rootPID: fam.rootPID,
+                                    customAction: MonitorProcessActionRunner.familyCustomAction(for: fam),
+                                    totalProcessCount: fam.processCount,
+                                    members: fam.members,
+                                    highlight: (fam.rootPID != nil && nav.monitorFocusPID == fam.rootPID) || nav.monitorFocusName == fam.name
+                                )
+                            },
+                            primaryMetric: .cpu
+                        )
+                    }
+                }
+            }
             MDCard {
                 VStack(alignment: .leading, spacing: 8) {
-                    MDSectionTitle(title: L10n.t("monitor.top_cpu"))
+                    MDSectionTitle(title: L10n.t("monitor.top_cpu"), meta: L10n.t("monitor.cpu.top_scope"))
                     MDTopProcessList(
                         processes: Array(monitor.snapshot.topCPU.prefix(10)),
                         name: { $0.name },
                         detail: { "PID \($0.pid)" },
                         value: { String(format: "%.1f%%", $0.usage) },
                         pid: { $0.pid },
+                        ageSeconds: { $0.identity.flatMap { $0.startSeconds > 0 ? $0.elapsedSeconds() : nil } },
                         highlight: { nav.monitorFocusPID == $0.pid }
                     )
                 }
@@ -1469,12 +2512,20 @@ struct MonitorRAMPane: View {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
                             MDSectionTitle(title: L10n.t("monitor.ram.title"))
-                            Text(L10n.t("memory.pressure.\(monitor.snapshot.ramIsFresh() ? (ram?.pressure.value.rawValue ?? "unknown") : "unknown")"))
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(pressureTone)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(pressureTone.opacity(0.12), in: Capsule())
+                            let pressureValue = monitor.snapshot.ramIsFresh() ? (ram?.pressure.value ?? .unknown) : .unknown
+                            HStack(spacing: 5) {
+                                MDStatusDot(color: pressureTone, size: 6)
+                                Text(L10n.t("memory.pressure.\(pressureValue.rawValue)"))
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(
+                                        pressureValue == .warning || pressureValue == .critical
+                                            ? pressureTone
+                                            : MDTheme.secondary
+                                    )
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(MDTheme.surfaceInset, in: Capsule())
                         }
                         HStack(spacing: 14) {
                             MDRing(progress: ram?.usage ?? 0, size: 108, tint: MDTheme.chart2, center: Format.percent(ram?.usage), caption: L10n.t("monitor.ram.used"))
@@ -1515,58 +2566,22 @@ struct MonitorRAMPane: View {
                 MDCard {
                     VStack(alignment: .leading, spacing: 8) {
                         MDSectionTitle(title: L10n.t("monitor.ram.families"))
-                        MDTopProcessList(
-                            processes: Array(monitor.snapshot.processFamilies.prefix(10)),
-                            name: { fam in
-                                switch fam.kind {
-                                case .automatedBrowser:
-                                    return L10n.t("monitor.family.auto_browser", fam.name)
-                                case .iosSimulator:
-                                    return L10n.t("monitor.family.ios_sim")
-                                default:
-                                    return fam.name
-                                }
+                        MDExpandableFamilyList(
+                            items: Array(monitor.snapshot.processFamilies.prefix(10)).map { fam in
+                                ExpandableFamilyRowItem(
+                                    id: fam.id,
+                                    name: MonitorProcessActionRunner.familyDisplayName(for: fam),
+                                    detail: MonitorProcessActionRunner.familyDetailText(for: fam),
+                                    value: Format.memoryBytes(fam.footprintBytes),
+                                    oldestElapsedSeconds: fam.oldestElapsedSeconds(),
+                                    rootPID: fam.rootPID,
+                                    customAction: MonitorProcessActionRunner.familyCustomAction(for: fam),
+                                    totalProcessCount: fam.processCount,
+                                    members: fam.members,
+                                    highlight: (fam.rootPID != nil && nav.monitorFocusPID == fam.rootPID) || nav.monitorFocusName == fam.name
+                                )
                             },
-                            detail: { fam in
-                                switch fam.kind {
-                                case .automatedBrowser:
-                                    let hint = fam.automationHint ?? "automation"
-                                    return L10n.t("monitor.family.procs_hint", fam.processCount, hint)
-                                case .iosSimulator:
-                                    let devs = fam.bootedSimulators.map(\.name).joined(separator: ", ")
-                                    return devs.isEmpty
-                                        ? L10n.t("monitor.family.procs", fam.processCount)
-                                        : L10n.t("monitor.family.procs_hint", fam.processCount, devs)
-                                default:
-                                    return L10n.t("monitor.family.procs", fam.processCount)
-                                }
-                            },
-                            value: { Format.memoryBytes($0.footprintBytes) },
-                            pid: { $0.rootPID },
-                            customAction: { fam in
-                                switch fam.kind {
-                                case .automatedBrowser:
-                                    guard let rpid = fam.rootPID else { return nil }
-                                    return DefierAction(
-                                        kind: .quitAutomatedBrowser,
-                                        title: L10n.t("diag.act.quit_auto_browser"),
-                                        processPID: rpid,
-                                        processName: fam.name,
-                                        processIdentity: fam.rootIdentity
-                                    )
-                                case .iosSimulator:
-                                    guard fam.hasActiveSimulatedOS || !fam.bootedSimulators.isEmpty else { return nil }
-                                    return DefierAction(
-                                        kind: .shutdownSimulators,
-                                        title: L10n.t("diag.act.shutdown_sim")
-                                    )
-                                default:
-                                    return nil
-                                }
-                            },
-                            highlight: { fam in
-                                (fam.rootPID != nil && nav.monitorFocusPID == fam.rootPID) || nav.monitorFocusName == fam.name
-                            }
+                            primaryMetric: .ram
                         )
                     }
                 }
@@ -1580,6 +2595,7 @@ struct MonitorRAMPane: View {
                         detail: { "PID \($0.pid)" },
                         value: { Format.memoryBytes($0.usage) },
                         pid: { $0.pid },
+                        ageSeconds: { $0.identity.flatMap { $0.startSeconds > 0 ? $0.elapsedSeconds() : nil } },
                         highlight: { nav.monitorFocusPID == $0.pid }
                     )
                 }
@@ -1614,17 +2630,9 @@ struct MonitorDiskPane: View {
                         HStack(spacing: 8) {
                             Image(systemName: d.kind.isVirtual ? "opticaldisc" : "internaldrive")
                                 .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(d.kind.isVirtual ? MDTheme.tertiary : MDTheme.accent)
+                                .foregroundStyle(d.kind.isVirtual ? MDTheme.tertiary : MDTheme.secondary)
                             Text(d.name).font(.system(size: 15, weight: .semibold))
-                            Text(d.localizedKindLabel)
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(d.kind.isVirtual ? MDTheme.tertiary : MDTheme.accent)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(
-                                    (d.kind.isVirtual ? MDTheme.tertiary : MDTheme.accent).opacity(0.12),
-                                    in: Capsule()
-                                )
+                            MDTag(text: d.localizedKindLabel, tone: .neutral)
                             if d.removable {
                                 Text(L10n.t("monitor.disk.ejectable"))
                                     .font(.system(size: 10))
@@ -1633,13 +2641,13 @@ struct MonitorDiskPane: View {
                             Spacer()
                             Text(Format.percent(d.usage))
                                 .font(.system(size: 15, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(MDTheme.accent)
+                                .foregroundStyle(d.usage > 0.85 && !d.kind.isVirtual ? MDTheme.warning : MDTheme.label)
                         }
                         MDProgressBar(
                             progress: d.usage,
                             tint: d.kind.isVirtual
-                                ? MDTheme.tertiary
-                                : (d.usage > 0.85 ? MDTheme.warning : MDTheme.chart1)
+                                ? MDTheme.meterSubtle
+                                : (d.usage > 0.92 ? MDTheme.danger : (d.usage > 0.85 ? MDTheme.warning : MDTheme.success))
                         )
                         row(L10n.t("monitor.disk.type"), diskTypeLine(d))
                         row(L10n.t("monitor.disk.path"), d.path)
@@ -1690,35 +2698,66 @@ struct MonitorDiskPane: View {
 
 struct MonitorGPUPane: View {
     @EnvironmentObject private var monitor: MonitorService
+    @ObservedObject private var nav = AppNavigator.shared
 
     private var primaryGPU: GPUInfo? {
         monitor.snapshot.gpusAreFresh() ? monitor.snapshot.gpus.first : nil
     }
 
+    private var gpuTemperatureCelsius: Double? {
+        guard monitor.snapshot.sensorsAreFresh() else { return nil }
+        return monitor.snapshot.sensors
+            .filter { $0.group == "GPU" && ($0.unit.contains("°") || $0.unit == "C") && $0.value.isFinite }
+            .map(\.value)
+            .max()
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            MonitorRunawayProcessesCard()
+
             if monitor.snapshot.gpus.isEmpty {
                 MDCard { Text(L10n.t("monitor.gpu.empty")).foregroundStyle(MDTheme.secondary).padding(.vertical, 20) }
             } else {
                 MDEqualSplit {
                     MDCard(fillHeight: true) {
                         VStack(alignment: .leading, spacing: 12) {
-                            MDSectionTitle(title: primaryGPU?.model ?? monitor.snapshot.gpus.first?.model ?? "GPU")
+                            HStack {
+                                MDSectionTitle(title: primaryGPU?.model ?? monitor.snapshot.gpus.first?.model ?? "GPU")
+                                if let temp = gpuTemperatureCelsius {
+                                    let tone: Color = temp >= 90 ? MDTheme.danger : (temp >= 75 ? MDTheme.warning : MDTheme.secondary)
+                                    Text(String(format: "%.0f°C", temp))
+                                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                        .foregroundStyle(tone)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(tone.opacity(0.12), in: Capsule())
+                                }
+                            }
                             HStack(spacing: 16) {
                                 MDRing(
                                     progress: primaryGPU?.utilization ?? 0,
-                                    size: 104,
+                                    size: 108,
                                     tint: MDTheme.chart3,
                                     center: primaryGPU?.utilization.map { Format.percent($0) } ?? "—",
                                     caption: L10n.t("monitor.gpu.util")
                                 )
-                                VStack(alignment: .leading, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 7) {
                                     row(L10n.t("monitor.gpu.vendor"), primaryGPU?.vendor ?? "—")
-                                    row(L10n.t("monitor.gpu.util"), primaryGPU?.utilization.map { Format.percent($0) } ?? "—")
-                                    if let cores = primaryGPU?.cores {
-                                        row(L10n.t("monitor.gpu.cores"), "\(cores)")
-                                    } else if monitor.snapshot.host.gpuCoreLabel != "—" {
-                                        row(L10n.t("monitor.gpu.cores"), monitor.snapshot.host.gpuCoreLabel)
+                                    if let cores = primaryGPU?.cores, cores > 0 {
+                                        row(L10n.t("monitor.gpu.cores"), L10n.t("monitor.gpu.cores_value", cores))
+                                    }
+                                    if let renderer = primaryGPU?.rendererUtilization {
+                                        row(L10n.t("monitor.gpu.renderer"), Format.percent(renderer))
+                                    }
+                                    if let tiler = primaryGPU?.tilerUtilization {
+                                        row(L10n.t("monitor.gpu.tiler"), Format.percent(tiler))
+                                    }
+                                    if let inUse = primaryGPU?.memoryInUseBytes {
+                                        row(L10n.t("monitor.gpu.mem_in_use"), Format.memoryBytes(inUse))
+                                    }
+                                    if let alloc = primaryGPU?.memoryAllocatedBytes {
+                                        row(L10n.t("monitor.gpu.mem_allocated"), Format.memoryBytes(alloc))
                                     }
                                 }
                             }
@@ -1730,7 +2769,7 @@ struct MonitorGPUPane: View {
                     MDCard(fillHeight: true) {
                         VStack(alignment: .leading, spacing: 10) {
                             MDSectionTitle(title: L10n.t("monitor.gpu.trend"))
-                            SingleLineChart(values: monitor.snapshot.dashGPUSeries, color: MDTheme.chart3, height: 118)
+                            SingleLineChart(values: monitor.snapshot.dashGPUSeries, color: MDTheme.chart3, height: 126)
                             HStack {
                                 Text("-60s").font(.system(size: 10)).foregroundStyle(MDTheme.tertiary)
                                 Spacer()
@@ -1749,11 +2788,120 @@ struct MonitorGPUPane: View {
                                 Text(g.model).font(.system(size: 15, weight: .semibold))
                                 row(L10n.t("monitor.gpu.vendor"), g.vendor ?? "—")
                                 row(L10n.t("monitor.gpu.util"), g.utilization.map { Format.percent($0) } ?? "—")
+                                if let cores = g.cores, cores > 0 {
+                                    row(L10n.t("monitor.gpu.cores"), L10n.t("monitor.gpu.cores_value", cores))
+                                }
+                                if let inUse = g.memoryInUseBytes {
+                                    row(L10n.t("monitor.gpu.mem_in_use"), Format.memoryBytes(inUse))
+                                }
                             }
                         }
                     }
                 }
+
+                if monitor.snapshot.topGPUIsFresh(), !monitor.snapshot.gpuFamilies.isEmpty {
+                    MDCard {
+                        VStack(alignment: .leading, spacing: 8) {
+                            MDSectionTitle(title: L10n.t("monitor.gpu.families"))
+                            MDExpandableFamilyList(
+                                items: gpuExpandableFamilyItems,
+                                primaryMetric: .gpu
+                            )
+                        }
+                    }
+                }
+
+                MDCard {
+                    VStack(alignment: .leading, spacing: 8) {
+                        MDSectionTitle(title: L10n.t("monitor.gpu.top_processes"), meta: L10n.t("monitor.gpu.top_meta"))
+                        if !monitor.snapshot.topGPUIsFresh() {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text(L10n.t("monitor.gpu.sampling_processes"))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(MDTheme.secondary)
+                            }
+                            .padding(.vertical, 8)
+                        } else if monitor.snapshot.topGPU.isEmpty {
+                            Text(L10n.t("monitor.gpu.no_processes"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(MDTheme.secondary)
+                                .padding(.vertical, 8)
+                        } else {
+                            MDTopProcessList(
+                                processes: Array(monitor.snapshot.topGPU.prefix(10)),
+                                name: { $0.name },
+                                detail: { L10n.t("monitor.gpu.proc_detail", $0.pid, Format.gpuDuration($0.accumulatedSeconds)) },
+                                value: { String(format: "%.1f%%", $0.usage) },
+                                pid: { $0.pid },
+                                ageSeconds: { $0.identity.flatMap { $0.startSeconds > 0 ? $0.elapsedSeconds() : nil } },
+                                highlight: { nav.monitorFocusPID == $0.pid }
+                            )
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    private var gpuExpandableFamilyItems: [ExpandableFamilyRowItem] {
+        let families = monitor.snapshot.processFamiliesAreFresh() ? monitor.snapshot.processFamilies : []
+        return Array(monitor.snapshot.gpuFamilies.prefix(10)).map { gpuFam in
+            let matched = families.first { fam in
+                if let ap = gpuFam.appPath, !ap.isEmpty, fam.appPath == ap { return true }
+                if fam.id == gpuFam.id { return true }
+                if let rpid = gpuFam.rootPID, fam.rootPID == rpid { return true }
+                return false
+            }
+            let totalCount = max(gpuFam.processCount, matched?.processCount ?? gpuFam.processCount)
+            let oldestElapsed = matched?.oldestElapsedSeconds() ?? gpuFam.oldestElapsedSeconds()
+            let detail: String
+            if let oldestElapsed {
+                detail = L10n.t(
+                    "monitor.gpu.family_detail_age",
+                    totalCount,
+                    Format.processAge(seconds: oldestElapsed),
+                    Format.gpuDuration(gpuFam.accumulatedSeconds)
+                )
+            } else {
+                detail = L10n.t("monitor.gpu.family_detail", totalCount, Format.gpuDuration(gpuFam.accumulatedSeconds))
+            }
+            let fallbackMembers: [ProcessFamilyMember] = {
+                guard matched == nil else { return [] }
+                return monitor.snapshot.topGPU
+                    .filter { proc in
+                        if let ap = gpuFam.appPath, !ap.isEmpty, proc.appPath == ap { return true }
+                        return proc.ownerName == gpuFam.name
+                    }
+                    .map { proc in
+                        let role: ProcessSubprocessRole = proc.isSystemService ? .systemService : .gpuHelper
+                        return ProcessFamilyMember(
+                            pid: proc.pid,
+                            name: proc.name,
+                            role: role,
+                            gpuUsage: proc.usage,
+                            cumulativeGPUSeconds: proc.accumulatedSeconds,
+                            startSeconds: proc.identity?.startSeconds ?? 0,
+                            startMicroseconds: proc.identity?.startMicroseconds ?? 0,
+                            isMainProcess: proc.pid == gpuFam.rootPID,
+                            identity: proc.identity,
+                            directAction: nil
+                        )
+                    }
+            }()
+            let resolvedMembers = matched?.members ?? fallbackMembers
+            return ExpandableFamilyRowItem(
+                id: gpuFam.id,
+                name: gpuFam.name,
+                detail: detail,
+                value: String(format: "%.1f%%", gpuFam.usage),
+                oldestElapsedSeconds: oldestElapsed,
+                rootPID: gpuFam.rootPID,
+                customAction: matched.flatMap { MonitorProcessActionRunner.familyCustomAction(for: $0) },
+                totalProcessCount: totalCount,
+                members: resolvedMembers,
+                highlight: (gpuFam.rootPID != nil && nav.monitorFocusPID == gpuFam.rootPID) || nav.monitorFocusName == gpuFam.name
+            )
         }
     }
 
@@ -1847,5 +2995,528 @@ struct MonitorSensorsPane: View {
         if celsius >= 90 { return MDTheme.danger }
         if celsius >= 75 { return MDTheme.warning }
         return MDTheme.label
+    }
+}
+
+// MARK: - Runaway idle-burn / GPU-pinned process card (Dashboard, CPU & GPU panes)
+
+private struct RunawayRendererGroup: Identifiable {
+    let id: String
+    let appName: String
+    let items: [RunawayProcessFinding]
+    var totalCPU: Double { items.reduce(0) { $0 + $1.cpuUsage } }
+}
+
+private struct MonitorRunawayProcessesCard: View {
+    @EnvironmentObject private var monitor: MonitorService
+    @State private var statusMessage: String?
+    @State private var statusIsWarning = false
+    @State private var isActing = false
+    @State private var stubbornProcessIDs: Set<String> = []
+    @State private var clearBannerTask: Task<Void, Never>?
+
+    private var runaways: [RunawayProcessFinding] {
+        guard monitor.snapshot.runawayProcessesAreFresh() else { return [] }
+        return monitor.snapshot.runawayProcesses
+    }
+
+    private var subtitleKey: String {
+        let hasGPU = runaways.contains { $0.role == .gpuHelper && $0.gpuUsage >= 50 }
+        let hasCPU = runaways.contains { !($0.role == .gpuHelper && $0.gpuUsage >= 50) }
+        if hasGPU && hasCPU { return "monitor.runaway.subtitle_mixed" }
+        if hasGPU { return "monitor.runaway.subtitle_gpu" }
+        return "monitor.runaway.subtitle"
+    }
+
+    private var rendererGroups: [RunawayRendererGroup] {
+        let renderers = runaways.filter { $0.remediation == .terminateRendererSubprocess }
+        let grouped = Dictionary(grouping: renderers) { $0.identity.appPath ?? $0.appName }
+        return grouped.keys.sorted().compactMap { key in
+            guard let items = grouped[key], !items.isEmpty else { return nil }
+            let sorted = items.sorted {
+                if $0.cumulativeCPUSeconds != $1.cumulativeCPUSeconds { return $0.cumulativeCPUSeconds > $1.cumulativeCPUSeconds }
+                return $0.identity.pid < $1.identity.pid
+            }
+            return RunawayRendererGroup(id: key, appName: sorted[0].appName, items: sorted)
+        }
+        .sorted { $0.totalCPU > $1.totalCPU }
+    }
+
+    private var otherRunaways: [RunawayProcessFinding] {
+        runaways.filter { $0.remediation != .terminateRendererSubprocess }
+    }
+
+    var body: some View {
+        if !runaways.isEmpty || statusMessage != nil {
+            MDCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .center, spacing: 8) {
+                        let isAllClear = runaways.isEmpty && !statusIsWarning
+                        Image(systemName: isAllClear ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(isAllClear ? MDTheme.success : MDTheme.warning)
+                        Text(L10n.t("monitor.runaway.title"))
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(MDTheme.label)
+                        if !runaways.isEmpty {
+                            MDTag(text: L10n.t(subtitleKey), tone: .neutral)
+                        }
+                        Spacer(minLength: 8)
+                        if isActing {
+                            ProgressView().controlSize(.small)
+                        } else if statusMessage != nil {
+                            Button {
+                                clearBannerTask?.cancel()
+                                statusMessage = nil
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(MDTheme.tertiary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L10n.t("common.clear"))
+                        }
+                    }
+
+                    if let msg = statusMessage, !msg.isEmpty {
+                        Text(msg)
+                            .font(.system(size: 12))
+                            .foregroundStyle(statusIsWarning ? MDTheme.warning : MDTheme.success)
+                    }
+
+                    if !rendererGroups.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(rendererGroups) { group in
+                                rendererGroupView(group)
+                            }
+                        }
+                    }
+
+                    if !otherRunaways.isEmpty {
+                        if !rendererGroups.isEmpty {
+                            MDRowSeparator(leading: 0)
+                        }
+                        VStack(spacing: 0) {
+                            ForEach(Array(otherRunaways.enumerated()), id: \.element.id) { idx, item in
+                                singleRunawayRow(item)
+                                if idx < otherRunaways.count - 1 {
+                                    MDRowSeparator(leading: 0)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .accessibilityIdentifier("monitor.runawayCard")
+            .onDisappear {
+                clearBannerTask?.cancel()
+            }
+        }
+    }
+
+    private func rendererGroupView(_ group: RunawayRendererGroup) -> some View {
+        let allStubborn = !group.items.isEmpty && group.items.allSatisfy { stubbornProcessIDs.contains($0.id) }
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(group.appName)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(MDTheme.label)
+                MDTag(text: L10n.t("monitor.runaway.renderer_group_count", group.items.count), tone: .neutral)
+                Text(String(format: "%.0f%% CPU", group.totalCPU))
+                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(MDTheme.label)
+                Spacer(minLength: 8)
+                if allStubborn {
+                    Button(L10n.t("monitor.runaway.force_group", group.items.count)) {
+                        terminateRenderers(group.items, appName: group.appName, forceKill: true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(MDTheme.danger)
+                    .controlSize(.small)
+                    .disabled(isActing)
+                } else {
+                    Button(L10n.t("monitor.runaway.clean_group", group.items.count)) {
+                        terminateRenderers(group.items, appName: group.appName, forceKill: false)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(nil)
+                    .controlSize(.small)
+                    .disabled(isActing)
+                }
+            }
+
+            VStack(spacing: 0) {
+                ForEach(Array(group.items.enumerated()), id: \.element.id) { idx, item in
+                    rendererSubRow(item)
+                    if idx < group.items.count - 1 {
+                        MDRowSeparator(leading: 8)
+                    }
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(MDTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+    }
+
+    private func rendererSubRow(_ item: RunawayProcessFinding) -> some View {
+        let isStubborn = stubbornProcessIDs.contains(item.id)
+        return HStack(spacing: 8) {
+            MDTag(text: roleLabel(item.role), tone: .neutral)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("PID \(item.identity.pid)")
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .foregroundStyle(MDTheme.label)
+                Text(evidenceText(item))
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(MDTheme.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 6)
+            Text(String(format: "%.0f%%", item.cpuUsage))
+                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                .foregroundStyle(MDTheme.warning)
+            Button(isStubborn ? L10n.t("monitor.runaway.force_stop") : L10n.t("monitor.runaway.clean_single")) {
+                terminateRenderers([item], appName: item.appName, forceKill: isStubborn)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .disabled(isActing)
+        }
+        .padding(.vertical, 5)
+        .contextMenu {
+            Button {
+                terminateRenderers([item], appName: item.appName, forceKill: false)
+            } label: {
+                Label(L10n.t("monitor.runaway.clean_single"), systemImage: "xmark.circle")
+            }
+            Button {
+                terminateRenderers([item], appName: item.appName, forceKill: true)
+            } label: {
+                Label(L10n.t("monitor.runaway.force_stop"), systemImage: "bolt.slash")
+            }
+            Divider()
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString("\(item.appName) (PID \(item.identity.pid))", forType: .string)
+            } label: {
+                Label(L10n.t("context.copy_pid"), systemImage: "doc.on.doc")
+            }
+        }
+    }
+
+    private func singleRunawayRow(_ item: RunawayProcessFinding) -> some View {
+        let isGPUDominant = item.role == .gpuHelper && item.gpuUsage >= 50
+        let isStubborn = stubbornProcessIDs.contains(item.id)
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(item.appName)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(MDTheme.label)
+                    MDTag(text: roleLabel(item.role), tone: .neutral)
+                    Text("PID \(item.identity.pid)")
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(MDTheme.tertiary)
+                }
+                Text(evidenceText(item))
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(MDTheme.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            if isGPUDominant {
+                Text(String(format: "%.0f%% GPU", item.gpuUsage))
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(item.gpuUsage >= 85 ? MDTheme.danger : MDTheme.warning)
+            } else {
+                Text(String(format: "%.0f%%", item.cpuUsage))
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(MDTheme.warning)
+            }
+            switch item.remediation {
+            case .resetGPUProcess:
+                if isStubborn {
+                    Button(L10n.t("monitor.runaway.force_stop")) {
+                        resetGPUProcess(item, forceKill: true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(MDTheme.danger)
+                    .controlSize(.small)
+                    .disabled(isActing)
+                } else {
+                    Button(L10n.t("monitor.runaway.reset_gpu")) {
+                        resetGPUProcess(item, forceKill: false)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(nil)
+                    .controlSize(.small)
+                    .disabled(isActing)
+                }
+            case .terminateBackgroundProcess:
+                if isStubborn {
+                    Button(L10n.t("monitor.runaway.force_stop")) {
+                        terminateBackgroundProcess(item, forceKill: true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(MDTheme.danger)
+                    .controlSize(.small)
+                    .disabled(isActing)
+                } else {
+                    Button(L10n.t("diag.act.terminate_bg_process")) {
+                        terminateBackgroundProcess(item, forceKill: false)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isActing)
+                }
+            case .terminateAutomatedBrowser:
+                Button(L10n.t("diag.act.quit_auto_browser")) {
+                    AppNavigator.shared.handle(DefierAction(
+                        kind: .quitAutomatedBrowser,
+                        title: L10n.t("diag.act.quit_auto_browser"),
+                        processPID: Int(item.identity.pid),
+                        processName: item.appName,
+                        processIdentity: item.identity
+                    ))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isActing)
+            case .quitApplication:
+                Button(L10n.t("diag.act.quit_proc")) {
+                    AppNavigator.shared.handle(DefierAction(
+                        kind: .quitProcess,
+                        title: L10n.t("diag.act.quit_proc"),
+                        processPID: Int(item.identity.pid),
+                        processName: item.appName,
+                        processIdentity: item.identity
+                    ))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isActing)
+            case .inspectOnly, .terminateRendererSubprocess:
+                MDTag(text: L10n.t("monitor.runaway.readonly"), tone: .neutral)
+            }
+        }
+        .padding(.vertical, 6)
+        .contextMenu {
+            if item.remediation == .resetGPUProcess {
+                Button {
+                    resetGPUProcess(item, forceKill: false)
+                } label: {
+                    Label(L10n.t("monitor.runaway.reset_gpu"), systemImage: "arrow.clockwise.circle")
+                }
+                Button {
+                    resetGPUProcess(item, forceKill: true)
+                } label: {
+                    Label(L10n.t("monitor.runaway.force_stop"), systemImage: "bolt.slash")
+                }
+                Divider()
+            } else if item.remediation == .terminateBackgroundProcess {
+                Button {
+                    terminateBackgroundProcess(item, forceKill: false)
+                } label: {
+                    Label(L10n.t("diag.act.terminate_bg_process"), systemImage: "xmark.circle")
+                }
+                Button {
+                    terminateBackgroundProcess(item, forceKill: true)
+                } label: {
+                    Label(L10n.t("monitor.runaway.force_stop"), systemImage: "bolt.slash")
+                }
+                Divider()
+            }
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString("\(item.appName) (PID \(item.identity.pid))", forType: .string)
+            } label: {
+                Label(L10n.t("context.copy_pid"), systemImage: "doc.on.doc")
+            }
+        }
+    }
+
+    private func roleLabel(_ role: RunawayProcessRole) -> String {
+        switch role {
+        case .rendererHelper: return L10n.t("monitor.runaway.role.renderer")
+        case .gpuHelper: return L10n.t("monitor.runaway.role.gpu")
+        case .automatedBrowser: return L10n.t("monitor.runaway.role.auto_browser")
+        case .userApp: return L10n.t("monitor.runaway.role.app")
+        case .cliOrHelper: return L10n.t("monitor.runaway.role.helper")
+        }
+    }
+
+    private func evidenceText(_ item: RunawayProcessFinding) -> String {
+        let age = Format.processAge(seconds: item.elapsedSeconds)
+        if item.role == .gpuHelper && item.gpuUsage >= 50 {
+            return L10n.t(
+                "monitor.runaway.gpu_evidence_age",
+                age,
+                Format.gpuDuration(item.cumulativeGPUSeconds),
+                String(format: "%.0f", item.cpuUsage),
+                Format.memoryBytes(item.footprintBytes)
+            )
+        }
+        return L10n.t(
+            "monitor.runaway.evidence_age",
+            age,
+            Format.cpuBurnDuration(item.cumulativeCPUSeconds),
+            Format.rate(item.diskTotalBytesPerSec),
+            Format.memoryBytes(item.footprintBytes)
+        )
+    }
+
+    private func scheduleBannerAutoClear() {
+        clearBannerTask?.cancel()
+        clearBannerTask = Task {
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled else { return }
+            if runaways.isEmpty, !statusIsWarning {
+                statusMessage = nil
+            }
+        }
+    }
+
+    private func resetGPUProcess(_ item: RunawayProcessFinding, forceKill: Bool) {
+        guard !isActing else { return }
+        guard let verified = RunawaySubprocessExit.validatedGPUHelperIdentity(pid: item.identity.pid, expected: item.identity) else {
+            statusIsWarning = true
+            statusMessage = L10n.t("diag.quit.blocked")
+            return
+        }
+        let pidInt = Int(verified.pid)
+        guard MonitorProcessActionRunner.confirmAndSignal(.resetGPUProcess(verified), displayName: item.appName, forceKill: forceKill) else {
+            return
+        }
+
+        isActing = true
+        clearBannerTask?.cancel()
+        statusIsWarning = false
+        statusMessage = L10n.t("monitor.runaway.sent_gpu", item.appName, pidInt)
+
+        Task {
+            let check = await MonitorProcessActionRunner.verifyAfterSignal(
+                .resetGPUProcess(verified),
+                displayName: item.appName,
+                monitor: monitor
+            )
+            if check.stillAlive {
+                stubbornProcessIDs.insert(verified.id)
+            } else {
+                stubbornProcessIDs.remove(verified.id)
+            }
+            statusIsWarning = check.isWarning
+            statusMessage = check.bannerMessage
+            if !check.isWarning {
+                scheduleBannerAutoClear()
+            }
+            isActing = false
+        }
+    }
+
+    private func terminateBackgroundProcess(_ item: RunawayProcessFinding, forceKill: Bool) {
+        guard !isActing else { return }
+        guard let verified = RunawaySubprocessExit.validatedBackgroundProcessIdentity(pid: item.identity.pid, expected: item.identity) else {
+            statusIsWarning = true
+            statusMessage = L10n.t("diag.quit.blocked")
+            return
+        }
+        let pidInt = Int(verified.pid)
+        let alert = NSAlert()
+        if forceKill {
+            alert.messageText = L10n.t("monitor.runaway.confirm_bg_force_title", item.appName)
+            alert.informativeText = L10n.t("monitor.runaway.confirm_bg_force_body", pidInt)
+            alert.addButton(withTitle: L10n.t("monitor.runaway.force_stop"))
+        } else {
+            alert.messageText = L10n.t("monitor.runaway.confirm_bg_title", item.appName)
+            alert.informativeText = L10n.t("monitor.runaway.confirm_bg_body", pidInt)
+            alert.addButton(withTitle: L10n.t("diag.act.terminate_bg_process"))
+        }
+        alert.addButton(withTitle: L10n.t("common.cancel"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        isActing = true
+        clearBannerTask?.cancel()
+        let sig: Int32 = forceKill ? SIGKILL : SIGTERM
+        guard RunawaySubprocessExit.terminateBackgroundProcess(verified, signal: sig) == .requested else {
+            statusIsWarning = true
+            statusMessage = L10n.t("diag.quit.fail", item.appName)
+            isActing = false
+            return
+        }
+        statusIsWarning = false
+        statusMessage = L10n.t("monitor.runaway.sent_bg", item.appName, pidInt)
+
+        Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            _ = await monitor.refreshAfterProcessAction()
+            if verified.isCurrent() {
+                stubbornProcessIDs.insert(verified.id)
+                statusIsWarning = true
+                statusMessage = L10n.t("monitor.runaway.bg_still_running", pidInt)
+            } else {
+                stubbornProcessIDs.remove(verified.id)
+                statusIsWarning = false
+                statusMessage = L10n.t("monitor.runaway.verified_bg_cleared", item.appName, pidInt)
+                scheduleBannerAutoClear()
+            }
+            isActing = false
+        }
+    }
+
+    private func terminateRenderers(_ targets: [RunawayProcessFinding], appName: String, forceKill: Bool) {
+        guard !isActing else { return }
+        let verified = DefierActionGuard.validatedRunawayRendererIdentities(
+            identities: targets.map(\.identity)
+        )
+        guard !verified.isEmpty else {
+            statusIsWarning = true
+            statusMessage = L10n.t("diag.quit.blocked")
+            return
+        }
+        let pidList = verified.map { String($0.pid) }.joined(separator: ", ")
+        let alert = NSAlert()
+        if forceKill {
+            alert.messageText = L10n.t("monitor.runaway.confirm_force_title", appName, verified.count)
+            alert.informativeText = L10n.t("monitor.runaway.confirm_force_body", pidList)
+            alert.addButton(withTitle: L10n.t("monitor.runaway.force_stop"))
+        } else {
+            alert.messageText = L10n.t("monitor.runaway.confirm_renderers_title", appName, verified.count)
+            alert.informativeText = L10n.t("monitor.runaway.confirm_renderers_body", pidList)
+            alert.addButton(withTitle: L10n.t("diag.act.quit_runaway_renderers_count", verified.count))
+        }
+        alert.addButton(withTitle: L10n.t("common.cancel"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        isActing = true
+        clearBannerTask?.cancel()
+        let sig: Int32 = forceKill ? SIGKILL : SIGTERM
+        let batch = RunawaySubprocessExit.terminateRenderers(verified, signal: sig)
+        if batch.requested.isEmpty {
+            statusIsWarning = true
+            statusMessage = L10n.t("diag.quit.fail", appName)
+            isActing = false
+            return
+        }
+        statusIsWarning = false
+        statusMessage = L10n.t("monitor.runaway.sent_renderers", appName, batch.requested.count)
+
+        let expectedIDs = Set(verified.map(\.id))
+        Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            _ = await monitor.refreshAfterProcessAction()
+            let stillAlive = verified.filter { $0.isCurrent() }
+            if stillAlive.isEmpty {
+                stubbornProcessIDs.subtract(expectedIDs)
+                statusIsWarning = false
+                statusMessage = L10n.t("monitor.runaway.verified_cleared", appName, batch.requested.count)
+                scheduleBannerAutoClear()
+            } else {
+                stubbornProcessIDs.formUnion(stillAlive.map(\.id))
+                statusIsWarning = true
+                statusMessage = L10n.t("monitor.runaway.still_running", stillAlive.count)
+            }
+            isActing = false
+        }
     }
 }

@@ -8,7 +8,6 @@ import MonitorKit
 struct MisterDefenderChatBody: View {
     @ObservedObject var vm: AIChatViewModel
     var skin: PetSkin = PetSkinStore.current
-    @EnvironmentObject private var monitor: MonitorService
     @ObservedObject private var nav = AppNavigator.shared
 
     @State private var draft = ""
@@ -65,9 +64,6 @@ struct MisterDefenderChatBody: View {
                 bumpScroll(delay: 0.12)
             }
         }
-        .onChange(of: draft) { _, new in
-            vm.input = new
-        }
         .onChange(of: skin) { _, _ in
             // 头像随皮肤；强制重绘
             scrollToken &+= 1
@@ -106,7 +102,7 @@ struct MisterDefenderChatBody: View {
                                     .id(msg.id)
                             }
 
-                            if vm.isSending {
+                            if vm.isSending && !vm.hasStreamingAssistantBubble {
                                 loadingBubble(bubbleMax: bubbleMax)
                                     .id("chat-loading")
                             }
@@ -516,7 +512,7 @@ struct MisterDefenderChatBody: View {
         guard !text.isEmpty else { return }
         vm.input = text
         draft = ""
-        vm.send(monitor: monitor)
+        vm.send(monitor: MonitorService.shared)
         bumpScroll(delay: 0.05)
     }
 
@@ -574,7 +570,8 @@ struct MisterDefenderChatBody: View {
         // fallthrough handled below if more cases exist
         case .openMonitor: return "gauge.with.dots.needle.67percent"
         case .openDiagnostic: return "stethoscope"
-        case .quitProcess, .quitAutomatedBrowser: return "xmark.circle"
+        case .resetGPUProcess: return "arrow.clockwise.circle"
+        case .quitProcess, .quitAutomatedBrowser, .terminateRunawayRenderers, .terminateBackgroundProcess: return "xmark.circle"
         case .shutdownSimulators: return "iphone.slash"
         case .openSettings: return "gearshape"
         case .none: return "arrow.right.circle"
@@ -587,7 +584,7 @@ struct MisterDefenderChatBody: View {
         case .cleanup, .openAITools, .openSoftware, .openSoftwareServices, .openMonitor, .openDiagnostic, .openSettings:
             return L10n.t("chat.act.open")
         case .uninstall: return L10n.t("chat.act.preview")
-        case .quitProcess, .quitAutomatedBrowser, .shutdownSimulators: return L10n.t("chat.act.quit")
+        case .quitProcess, .quitAutomatedBrowser, .terminateRunawayRenderers, .resetGPUProcess, .terminateBackgroundProcess, .shutdownSimulators: return L10n.t("chat.act.quit")
         case .none: return L10n.t("chat.act.go")
         }
     }

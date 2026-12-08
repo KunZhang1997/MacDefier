@@ -4,6 +4,8 @@ import Foundation
 import CleanupKit
 
 enum CleanupAIScan {
+    @MainActor private static var lastNarrativeWasFallback = false
+
     @MainActor
     static var isConfigured: Bool {
         let s = AISettingsStore.load()
@@ -36,6 +38,7 @@ enum CleanupAIScan {
 
         // If AI failed / skipped, still give a readable rule summary for chat + page.
         if (service.aiNarrative ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lastNarrativeWasFallback = true
             service.aiNarrative = ruleBasedNarrative(service: service)
             service.lastAIError = nil
         }
@@ -116,14 +119,16 @@ enum CleanupAIScan {
     @MainActor
     static func enrichIfNeeded(service: CleanupService, useAI: Bool) async {
         guard useAI, isConfigured else { return }
-        // 仅新鲜 preview 可挂 AI；cleaning / 过期 / 扫描中一律跳过
+        // 仅新鲜 preview 可挂 AI；cleaning / 过期 / 扫描中 / 已在富化中一律跳过
         guard case .preview = service.phase,
               !service.isDestructiveBusy,
+              !service.isAIEnriching,
               service.hasFreshPreview
         else { return }
-        // 已有解读且预览仍新鲜：不重复消耗 API
-        let hasNarrative = !(service.aiNarrative ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if hasNarrative { return }
+        // 已有有效 AI 解读且预览仍新鲜：不重复消耗 API（规则兜底不锁死后续重试）
+        let trimmedNarrative = (service.aiNarrative ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let isRuleText = trimmedNarrative == ruleBasedNarrative(service: service).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedNarrative.isEmpty, !lastNarrativeWasFallback, !isRuleText { return }
 
         let settings = AISettingsStore.load()
         let ep = AIClient.resolveEndpoint(settings)
@@ -187,7 +192,7 @@ enum CleanupAIScan {
                 messages: [AIMessage(role: .user, content: prompt)],
                 settings: settings,
                 intensity: local ? .light : .standard,
-                systemExtra: systemExtra
+                systemOverride: systemExtra
             )
             var text = DiagnosticScanEngine.plainText(reply.content)
             text = sanitizeAIDisplay(text)
@@ -204,20 +209,23 @@ enum CleanupAIScan {
                     ],
                     settings: settings,
                     intensity: .light,
-                    systemExtra: systemExtra
+                    systemOverride: systemExtra
                 )
                 text = sanitizeAIDisplay(DiagnosticScanEngine.plainText(retry.content))
             }
             if isUselessAIText(text) {
+                lastNarrativeWasFallback = true
                 service.finishAIEnrichment(
                     token: token,
                     narrative: ruleBasedNarrative(service: service),
                     error: nil
                 )
             } else {
+                lastNarrativeWasFallback = false
                 service.finishAIEnrichment(token: token, narrative: text, error: nil)
             }
         } catch {
+            lastNarrativeWasFallback = true
             service.finishAIEnrichment(
                 token: token,
                 narrative: ruleBasedNarrative(service: service),

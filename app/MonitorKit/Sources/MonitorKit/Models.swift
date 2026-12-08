@@ -468,12 +468,127 @@ public struct GPUInfo: Identifiable, Codable, Sendable, Equatable {
     public var model: String
     public var utilization: Double?
     public var cores: Int?
+    /// Normalized 0...1 renderer utilization from IOAccelerator PerformanceStatistics.
+    public var rendererUtilization: Double?
+    /// Normalized 0...1 tiler utilization from IOAccelerator PerformanceStatistics.
+    public var tilerUtilization: Double?
+    /// Total GPU-allocated system/VRAM memory in bytes.
+    public var memoryAllocatedBytes: Double?
+    /// Actively in-use GPU memory in bytes.
+    public var memoryInUseBytes: Double?
 
-    public init(vendor: String? = nil, model: String, utilization: Double? = nil, cores: Int? = nil) {
+    public init(
+        vendor: String? = nil,
+        model: String,
+        utilization: Double? = nil,
+        cores: Int? = nil,
+        rendererUtilization: Double? = nil,
+        tilerUtilization: Double? = nil,
+        memoryAllocatedBytes: Double? = nil,
+        memoryInUseBytes: Double? = nil
+    ) {
         self.vendor = vendor
         self.model = model
         self.utilization = utilization
         self.cores = cores
+        self.rendererUtilization = rendererUtilization
+        self.tilerUtilization = tilerUtilization
+        self.memoryAllocatedBytes = memoryAllocatedBytes
+        self.memoryInUseBytes = memoryInUseBytes
+    }
+}
+
+public struct GPUProcessUsage: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { identity?.id ?? "gpu:\(pid):\(name)" }
+    public var identity: MonitoredProcessIdentity?
+    public var pid: Int
+    /// Process-level display name (e.g., "Antigravity Helper" or "WindowServer").
+    public var name: String
+    /// Owning app or service name (e.g., "Antigravity" or "WindowServer").
+    public var ownerName: String
+    /// Active GPU time percentage over the sampling window (ΔaccumulatedGPUTime / ΔwallTime * 100).
+    public var usage: Double
+    /// Cumulative GPU execution time reported by IOKit, in seconds.
+    public var accumulatedSeconds: Double
+    public var appPath: String?
+    public var isSystemService: Bool
+
+    public init(
+        pid: Int,
+        name: String,
+        ownerName: String? = nil,
+        usage: Double,
+        accumulatedSeconds: Double = 0,
+        appPath: String? = nil,
+        isSystemService: Bool = false,
+        identity: MonitoredProcessIdentity? = nil
+    ) {
+        self.identity = identity
+        self.pid = pid
+        self.name = name
+        self.ownerName = ownerName ?? name
+        self.usage = usage
+        self.accumulatedSeconds = accumulatedSeconds
+        self.appPath = appPath
+        self.isSystemService = isSystemService
+    }
+}
+
+public struct GPUAppFamilyUsage: Identifiable, Codable, Sendable, Equatable {
+    public var id: String
+    public var name: String
+    public var processCount: Int
+    public var usage: Double
+    public var accumulatedSeconds: Double
+    public var rootPID: Int?
+    public var rootIdentity: MonitoredProcessIdentity?
+    public var appPath: String?
+    public var isSystemService: Bool
+    public var oldestStartSeconds: UInt64?
+
+    public func oldestElapsedSeconds(at now: Date = Date()) -> TimeInterval? {
+        guard let start = oldestStartSeconds, start > 0 else { return nil }
+        return max(0, now.timeIntervalSince1970 - Double(start))
+    }
+
+    public init(
+        id: String,
+        name: String,
+        processCount: Int,
+        usage: Double,
+        accumulatedSeconds: Double = 0,
+        rootPID: Int? = nil,
+        rootIdentity: MonitoredProcessIdentity? = nil,
+        appPath: String? = nil,
+        isSystemService: Bool = false,
+        oldestStartSeconds: UInt64? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.processCount = processCount
+        self.usage = usage
+        self.accumulatedSeconds = accumulatedSeconds
+        self.rootPID = rootPID
+        self.rootIdentity = rootIdentity
+        self.appPath = appPath
+        self.isSystemService = isSystemService
+        self.oldestStartSeconds = oldestStartSeconds
+    }
+}
+
+public struct GPUProcessSnapshot: Sendable, Equatable {
+    public var processes: [GPUProcessUsage]
+    public var families: [GPUAppFamilyUsage]
+    public var sampledAt: Date
+
+    public init(
+        processes: [GPUProcessUsage] = [],
+        families: [GPUAppFamilyUsage] = [],
+        sampledAt: Date = Date()
+    ) {
+        self.processes = processes
+        self.families = families
+        self.sampledAt = sampledAt
     }
 }
 
@@ -529,12 +644,15 @@ public struct MonitorSnapshot: Sendable, Equatable {
     public var topCPU: [TopProcess]
     public var topRAM: [TopProcess]
     public var processFamilies: [ProcessFamilySummary] = []
+    public var runawayProcesses: [RunawayProcessFinding] = []
     public var topCPUSampledAt: Date
     public var topRAMSampledAt: Date
     public var processFamiliesSampledAt: Date = .distantPast
+    public var runawayProcessesSampledAt: Date = .distantPast
     public var topCPUFreshnessLimit: TimeInterval = 15
     public var topRAMFreshnessLimit: TimeInterval = 15
     public var processFamiliesFreshnessLimit: TimeInterval = 25
+    public var runawayProcessesFreshnessLimit: TimeInterval = 25
     public var diskActivity: DiskActivity? = nil
     public var disks: [DiskVolume]
     public var disksSampledAt: Date
@@ -545,6 +663,10 @@ public struct MonitorSnapshot: Sendable, Equatable {
     public var gpus: [GPUInfo]
     public var gpusSampledAt: Date
     public var gpusFreshnessLimit: TimeInterval = 15
+    public var topGPU: [GPUProcessUsage] = []
+    public var gpuFamilies: [GPUAppFamilyUsage] = []
+    public var topGPUSampledAt: Date = .distantPast
+    public var topGPUFreshnessLimit: TimeInterval = 15
     public var sensors: [SensorReading]
     public var sensorsSampledAt: Date
     public var sensorsFreshnessLimit: TimeInterval = 15
@@ -602,9 +724,38 @@ public struct MonitorSnapshot: Sendable, Equatable {
             && processFamilies.allSatisfy { $0.footprintBytes.isFinite && $0.footprintBytes >= 0 && $0.cpuUsage.isFinite && $0.cpuUsage >= 0 }
     }
 
+    public func runawayProcessesAreFresh(at now: Date = Date()) -> Bool {
+        Self.isFresh(runawayProcessesSampledAt, at: now, limit: runawayProcessesFreshnessLimit)
+            && runawayProcesses.allSatisfy {
+                $0.cpuUsage.isFinite && $0.cpuUsage >= 0
+                    && $0.cumulativeCPUSeconds.isFinite && $0.cumulativeCPUSeconds >= 0
+                    && $0.gpuUsage.isFinite && $0.gpuUsage >= 0
+                    && $0.cumulativeGPUSeconds.isFinite && $0.cumulativeGPUSeconds >= 0
+                    && $0.elapsedSeconds.isFinite && $0.elapsedSeconds >= 0
+            }
+    }
+
     public func gpusAreFresh(at now: Date = Date()) -> Bool {
         !gpus.isEmpty && Self.isFresh(gpusSampledAt, at: now, limit: gpusFreshnessLimit)
-            && gpus.allSatisfy { $0.utilization.map { $0.isFinite && (0...1).contains($0) } ?? true }
+            && gpus.allSatisfy {
+                ($0.utilization.map { $0.isFinite && (0...1).contains($0) } ?? true)
+                    && ($0.rendererUtilization.map { $0.isFinite && (0...1).contains($0) } ?? true)
+                    && ($0.tilerUtilization.map { $0.isFinite && (0...1).contains($0) } ?? true)
+                    && ($0.memoryAllocatedBytes.map { $0.isFinite && $0 >= 0 } ?? true)
+                    && ($0.memoryInUseBytes.map { $0.isFinite && $0 >= 0 } ?? true)
+            }
+    }
+
+    public func topGPUIsFresh(at now: Date = Date()) -> Bool {
+        Self.isFresh(topGPUSampledAt, at: now, limit: topGPUFreshnessLimit)
+            && topGPU.allSatisfy {
+                $0.pid > 0 && $0.usage.isFinite && $0.usage >= 0
+                    && $0.accumulatedSeconds.isFinite && $0.accumulatedSeconds >= 0
+            }
+            && gpuFamilies.allSatisfy {
+                $0.processCount > 0 && $0.usage.isFinite && $0.usage >= 0
+                    && $0.accumulatedSeconds.isFinite && $0.accumulatedSeconds >= 0
+            }
     }
 
     public func sensorsAreFresh(at now: Date = Date()) -> Bool {
@@ -635,11 +786,14 @@ public struct MonitorSnapshot: Sendable, Equatable {
         ram: RAMUsage? = nil,
         topCPU: [TopProcess] = [],
         topRAM: [TopProcess] = [],
+        runawayProcesses: [RunawayProcessFinding] = [],
         disks: [DiskVolume] = [],
         disksSampledAt: Date = .distantPast,
         network: [NetworkInterfaceUsage] = [],
         networkOverview: NetworkOverview = .init(),
         gpus: [GPUInfo] = [],
+        topGPU: [GPUProcessUsage] = [],
+        gpuFamilies: [GPUAppFamilyUsage] = [],
         sensors: [SensorReading] = [],
         sensorsAvailable: Bool = true,
         host: HostSummary = .init(),
@@ -649,8 +803,10 @@ public struct MonitorSnapshot: Sendable, Equatable {
         updatedAt: Date = Date(),
         topCPUSampledAt: Date = .distantPast,
         topRAMSampledAt: Date = .distantPast,
+        runawayProcessesSampledAt: Date = .distantPast,
         networkSampledAt: Date = .distantPast,
         gpusSampledAt: Date = .distantPast,
+        topGPUSampledAt: Date = .distantPast,
         sensorsSampledAt: Date = .distantPast,
         battery: BatteryInfo? = nil
     ) {
@@ -659,8 +815,10 @@ public struct MonitorSnapshot: Sendable, Equatable {
         self.ram = ram
         self.topCPU = topCPU
         self.topRAM = topRAM
+        self.runawayProcesses = runawayProcesses
         self.topCPUSampledAt = topCPUSampledAt
         self.topRAMSampledAt = topRAMSampledAt
+        self.runawayProcessesSampledAt = runawayProcessesSampledAt
         self.disks = disks
         self.disksSampledAt = disksSampledAt
         self.network = network
@@ -668,6 +826,9 @@ public struct MonitorSnapshot: Sendable, Equatable {
         self.networkSampledAt = networkSampledAt
         self.gpus = gpus
         self.gpusSampledAt = gpusSampledAt
+        self.topGPU = topGPU
+        self.gpuFamilies = gpuFamilies
+        self.topGPUSampledAt = topGPUSampledAt
         self.sensors = sensors
         self.sensorsSampledAt = sensorsSampledAt
         self.battery = battery

@@ -193,7 +193,11 @@ class Lifecycle:
             # Application folders are shallow: never inspect another app's embedded helpers.
             shallow = root in (self.home / 'Applications', self.applications)
             for base, dirs, _ in os.walk(root, followlinks=False):
-                dirs[:] = [d for d in dirs if d not in ('.git', 'node_modules', 'SourcePackages')]
+                dirs[:] = [
+                    d for d in dirs
+                    if d not in ('.git', 'node_modules', 'SourcePackages',
+                                 'Intermediates.noindex', 'Index.noindex', 'ModuleCache.noindex')
+                ]
                 for name in list(dirs):
                     app = Path(base) / name
                     if not name.endswith('.app'):
@@ -303,6 +307,10 @@ def main():
         tracked = Path(os.environ['SINGLE_APP_WORK']) / 'build-roots.jsonl'
         roots = [lifecycle.validate_build_root(json.loads(line))
                  for line in tracked.read_text().splitlines()] if tracked.exists() else []
+        for extra in args:
+            root = lifecycle.validate_build_root(extra)
+            if root not in roots:
+                roots.append(root)
         lifecycle.cleanup(roots)
     else:
         raise ValueError(f'Unknown action: {action}')

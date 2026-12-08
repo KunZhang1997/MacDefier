@@ -27,6 +27,8 @@ final class PetCoordinator: ObservableObject {
     private var banterLoopTask: Task<Void, Never>?
     private var setupHintTask: Task<Void, Never>?
     private var displayTask: Task<Void, Never>?
+    private var sustainTask: Task<Void, Never>?
+    private var isStarted = false
     private var banterDisplayId = UUID()
     private var lastBanterAt = Date.distantPast
 
@@ -53,6 +55,8 @@ final class PetCoordinator: ObservableObject {
     private let cleanupBytesThreshold: UInt64 = 500 * 1_000_000
 
     func start(monitor: MonitorService) {
+        if isStarted, self.monitor === monitor { return }
+        isStarted = true
         self.monitor = monitor
         cancellables.removeAll()
 
@@ -68,11 +72,12 @@ final class PetCoordinator: ObservableObject {
 
         monitor.$snapshot
             .map { snapshot in
-                let cpuBucket = Int((snapshot.cpu?.totalUsage ?? 0) * 20)
+                let cpuFresh = snapshot.cpuIsFresh()
+                let cpuBucket = cpuFresh ? Int((snapshot.cpu?.totalUsage ?? 0) * 20) : -1
                 let ramBucket = Int((snapshot.ram?.usage ?? 0) * 20)
                 let ramElevated = snapshot.ramIsFresh() && HealthThresholds.isMemoryPressureElevated(snapshot.ram)
                 let diskTight = snapshot.systemDiskIsFresh() && HealthThresholds.isSystemDiskTight(snapshot.disks)
-                return "\(cpuBucket)|\(ramBucket)|\(ramElevated)|\(diskTight)"
+                return "\(cpuFresh)|\(cpuBucket)|\(ramBucket)|\(ramElevated)|\(diskTight)"
             }
             .removeDuplicates()
             .receive(on: RunLoop.main)
@@ -93,6 +98,7 @@ final class PetCoordinator: ObservableObject {
     }
 
     func stop() {
+        isStarted = false
         banterLoopRunning = false
         banterLoopId = UUID()
         banterLoopTask?.cancel()
@@ -101,6 +107,9 @@ final class PetCoordinator: ObservableObject {
         setupHintTask = nil
         displayTask?.cancel()
         displayTask = nil
+        sustainTask?.cancel()
+        sustainTask = nil
+        monitorHighSince = nil
         cancellables.removeAll()
         monitor = nil
     }
@@ -172,6 +181,8 @@ final class PetCoordinator: ObservableObject {
     private func updateMonitorPressureClock() {
         guard let snap = monitor?.snapshot else {
             monitorHighSince = nil
+            sustainTask?.cancel()
+            sustainTask = nil
             return
         }
         let cpuHigh = snap.cpuIsFresh() && (snap.cpu?.totalUsage ?? 0) >= HealthThresholds.cpuHighUsage
@@ -180,8 +191,19 @@ final class PetCoordinator: ObservableObject {
         let high = cpuHigh || ramHigh || diskTight
         if high {
             if monitorHighSince == nil { monitorHighSince = Date() }
+            if !isMonitorPressureActive, let since = monitorHighSince, sustainTask == nil {
+                let remaining = max(0.05, monitorSustain - Date().timeIntervalSince(since) + 0.05)
+                sustainTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                    guard !Task.isCancelled, let self else { return }
+                    self.sustainTask = nil
+                    self.refresh()
+                }
+            }
         } else {
             monitorHighSince = nil
+            sustainTask?.cancel()
+            sustainTask = nil
         }
     }
 

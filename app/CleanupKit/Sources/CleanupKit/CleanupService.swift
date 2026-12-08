@@ -58,6 +58,7 @@ public final class CleanupService: ObservableObject {
     private(set) var frozenTrashPaths: [String] = []
     private var activeAIToken: CleanupAIEnrichmentToken?
     private var previewIndex = CleanupPreviewIndex()
+    private var selectionTracker = CleanupPreviewIndex().makeSelectionTracker(selectedIDs: [])
     private var previewExpiryTask: Task<Void, Never>?
     private var cachedTotalBytes: UInt64 = 0
     private var cachedSelectedBytes: UInt64 = 0
@@ -183,15 +184,13 @@ public final class CleanupService: ObservableObject {
     }
 
     public var selectableCount: Int {
-        groups.reduce(0) { total, group in
-            total + group.items.filter { $0.risk != .skip }.count
-        }
+        previewIndex.selectableCount
     }
 
     public var allSelectableSelected: Bool {
-        let selectable = allItems.filter { $0.risk != .skip }
-        guard !selectable.isEmpty else { return false }
-        return selectable.allSatisfy(\.isSelected)
+        let totalSelectable = previewIndex.selectableCount
+        guard totalSelectable > 0 else { return false }
+        return cachedSelectedCount == totalSelectable
     }
 
     public var allItems: [CleanableItem] {
@@ -490,9 +489,11 @@ public final class CleanupService: ObservableObject {
         let item = groups[location.group].items[location.item]
         let next = selected && item.risk != .skip
         guard item.isSelected != next else { return }
-        var updated = groups
-        updated[location.group].items[location.item].isSelected = next
-        applySelection(updated)
+        if selectionTracker.setSelected(id: itemID, selected: next, in: previewIndex) {
+            cachedSelectedCount = selectionTracker.selectedCount
+            cachedSelectedBytes = selectionTracker.selectedBytes
+        }
+        groups[location.group].items[location.item].isSelected = next
     }
 
     /// Explicit user bulk selection, including caution and Trash items.
@@ -500,11 +501,17 @@ public final class CleanupService: ObservableObject {
     public func setAllSelected(_ selected: Bool, in category: CleanupCategory? = nil) {
         guard canEditSelection else { return }
         var updated = groups
+        var changed = false
         for g in updated.indices where category == nil || updated[g].category == category {
             for i in updated[g].items.indices {
-                updated[g].items[i].isSelected = selected && updated[g].items[i].risk != .skip
+                let next = selected && updated[g].items[i].risk != .skip
+                if updated[g].items[i].isSelected != next {
+                    updated[g].items[i].isSelected = next
+                    changed = true
+                }
             }
         }
+        guard changed else { return }
         applySelection(updated)
     }
 
@@ -517,29 +524,38 @@ public final class CleanupService: ObservableObject {
     /// 不取消用户已手勾的谨慎项（如 CLI 卸后数据），避免「勾了 Claude 再点勾选低风险 → 被清掉」。
     public func selectLowRiskOnly() {
         var updated = groups
+        var changed = false
         for g in updated.indices {
             for i in updated[g].items.indices {
                 let item = updated[g].items[i]
                 if item.risk == .skip {
-                    updated[g].items[i].isSelected = false
+                    if item.isSelected {
+                        updated[g].items[i].isSelected = false
+                        changed = true
+                    }
                     continue
                 }
-                if item.isLowRiskBulkEligible {
+                if item.isLowRiskBulkEligible, !item.isSelected {
                     updated[g].items[i].isSelected = true
+                    changed = true
                 }
-                // else: leave manual caution selection untouched
             }
         }
+        guard changed else { return }
         applySelection(updated)
     }
 
     public func clearAllSelection() {
+        guard cachedSelectedCount > 0 else { return }
         var updated = groups
+        var changed = false
         for g in updated.indices {
-            for i in updated[g].items.indices {
+            for i in updated[g].items.indices where updated[g].items[i].isSelected {
                 updated[g].items[i].isSelected = false
+                changed = true
             }
         }
+        guard changed else { return }
         applySelection(updated)
     }
 
@@ -569,11 +585,11 @@ public final class CleanupService: ObservableObject {
     }
 
     public var lowRiskCount: Int {
-        allItems.filter(\.isLowRiskBulkEligible).count
+        previewIndex.lowRiskCount
     }
 
     public var lowRiskBytes: UInt64 {
-        allItems.filter(\.isLowRiskBulkEligible).reduce(0) { $0 + $1.bytes }
+        previewIndex.lowRiskBytes
     }
 
     /// 当前勾选项经 PathGate 再确认后的实际执行路径（预览/确认/executor 必须一致；父子去重）。
@@ -778,11 +794,14 @@ public final class CleanupService: ObservableObject {
             let originalGroups = groups
             let preparation = Task.detached(priority: .utility) {
                 var remaining = originalGroups
+                let trashedSet = Set(result.trashedPaths)
+                let failedSet = Set(result.failedPaths)
+                let succeededSet = Set(result.succeededPaths)
                 for g in remaining.indices {
                     remaining[g].items = remaining[g].items.compactMap { item in
-                        if result.trashedPaths.contains(item.path) { return nil }
-                        let failed = item.allPaths.filter { result.failedPaths.contains($0) }
-                        let succeeded = item.allPaths.filter { result.succeededPaths.contains($0) }
+                        if trashedSet.contains(item.path) { return nil }
+                        let failed = item.allPaths.filter { failedSet.contains($0) }
+                        let succeeded = item.allPaths.filter { succeededSet.contains($0) }
                         guard !failed.isEmpty, !succeeded.isEmpty else {
                             // 全失败：保留项且默认不勾选
                             if !failed.isEmpty, succeeded.isEmpty {
@@ -853,18 +872,28 @@ public final class CleanupService: ObservableObject {
     }
 
     private func applySelection(_ updated: [CleanupCategoryGroup]) {
-        let before = Set(groups.flatMap(\.items).filter(\.isSelected).map(\.id))
-        let after = Set(updated.flatMap(\.items).filter(\.isSelected).map(\.id))
-        guard before != after else { return }
-        cachedSelectedCount = after.count
-        cachedSelectedBytes = previewIndex.bytes(selectedIDs: after)
+        var selected = Set<String>()
+        for g in updated {
+            for item in g.items where item.isSelected {
+                selected.insert(item.id)
+            }
+        }
+        selectionTracker = previewIndex.makeSelectionTracker(selectedIDs: selected)
+        cachedSelectedCount = selectionTracker.selectedCount
+        cachedSelectedBytes = selectionTracker.selectedBytes
         groups = updated
     }
 
     private func refreshByteSummaries() {
-        let selected = Set(groups.flatMap(\.items).filter(\.isSelected).map(\.id))
+        var selected = Set<String>()
+        for g in groups {
+            for item in g.items where item.isSelected {
+                selected.insert(item.id)
+            }
+        }
+        selectionTracker = previewIndex.makeSelectionTracker(selectedIDs: selected)
         cachedTotalBytes = previewIndex.totalBytes
-        cachedSelectedBytes = previewIndex.bytes(selectedIDs: selected)
-        cachedSelectedCount = selected.count
+        cachedSelectedBytes = selectionTracker.selectedBytes
+        cachedSelectedCount = selectionTracker.selectedCount
     }
 }

@@ -3,12 +3,31 @@ import IOKit.ps
 
 /// Read-only access to the public IOPowerSources snapshot API.
 public final class BatteryUsageSampler: Sampler<BatteryInfo> {
+    private var lastAbsentCheckUptime: Double = -1
+
+    public override func samplingDidStart() {
+        lastAbsentCheckUptime = -1
+    }
+
     public override func read() {
-        guard var value = Self.readBattery() else {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        if lastAbsentCheckUptime >= 0, nowUptime - lastAbsentCheckUptime < 60 {
+            return
+        }
+        let now = Date()
+        guard var value = Self.readBattery(sampledAt: now) else {
+            lastAbsentCheckUptime = -1
             publish(nil)
             return
         }
-        value.freshnessLimit = max(15, Double(interval) * 2)
+        if !value.isPresent {
+            // Desktop Macs without an internal battery never gain one every 15s; back off to 60s.
+            lastAbsentCheckUptime = nowUptime
+            value.freshnessLimit = 120
+        } else {
+            lastAbsentCheckUptime = -1
+            value.freshnessLimit = max(15, Double(interval) * 2)
+        }
         publish(value)
     }
 

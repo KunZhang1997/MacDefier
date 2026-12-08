@@ -8,7 +8,7 @@ struct MenuBarPanelView: View {
     @ObservedObject private var diagnosticScan = DiagnosticScanService.shared
     let height: CGFloat
     let navigate: (AppRoute, MonitorTab?) -> Void
-    @AppStorage(AppLanguage.storageKey) private var language = AppLanguage.chinese.rawValue
+    @AppStorage(AppLanguage.storageKey) private var language = AppLanguage.systemPreferred.rawValue
     @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system.rawValue
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var processMetric = ProcessMetric.memory
@@ -68,7 +68,12 @@ struct MenuBarPanelView: View {
         let reasonSeparator = AppLanguage.current.isEnglish ? ", " : "、"
         let reasons = score.topReasonKeys.map { L10n.t("diag.score.reason.\($0)") }.joined(separator: reasonSeparator)
         let scoreExplanation = reasons.isEmpty ? L10n.t("menupanel.score_help") : L10n.t("diag.score.mainly", reasons)
-        let tint = score.total.map { $0 >= 85 ? Color.green : Color.orange } ?? Color.secondary
+        let tint: Color = score.total.map { total in
+            if total >= 85 { return MDTheme.success }
+            if total >= 65 { return MDTheme.meterCalm }
+            if total >= 40 { return MDTheme.warning }
+            return MDTheme.danger
+        } ?? MDTheme.secondary
         return VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .center, spacing: 9) {
                 Image(systemName: score.total == nil ? "gauge.with.dots.needle.50percent" : "sun.max.fill")
@@ -127,11 +132,15 @@ struct MenuBarPanelView: View {
     private func gpuCard(_ s: MonitorSnapshot, now: Date) -> some View {
         let gpu = s.gpusAreFresh(at: now) ? s.gpus.first : nil
         let usage = gpu?.utilization.flatMap { $0.isFinite && (0...1).contains($0) ? $0 : nil }
+        let topProcess = s.topGPUIsFresh(at: now) ? s.topGPU.first(where: { $0.usage >= 1.0 }) : nil
         return metricCard(title: "GPU", icon: "square.3.layers.3d", tint: .orange, badge: temperature("GPU", s, now), tab: .gpu) {
             metricValue(usage.map(percent))
             PanelSparkline(values: usage == nil ? [] : s.dashGPUSeries, tint: .orange, maximum: 1)
                 .frame(height: 24)
-            caption(usage == nil ? L10n.t("menupanel.unavailable") : (gpu?.model ?? s.host.chip))
+            caption(usage == nil
+                    ? L10n.t("menupanel.unavailable")
+                    : (topProcess.map { "\($0.ownerName) · \(String(format: "%.0f%%", $0.usage))" }
+                       ?? gpu?.model ?? s.host.chip))
         }
     }
 
@@ -253,7 +262,7 @@ struct MenuBarPanelView: View {
                 VStack(spacing: 0) {
                     ForEach(rows) { process in
                         HStack(spacing: 7) {
-                            if let icon = processIcon(process.pid) {
+                            if let icon = processIcon(process.pid, name: process.name) {
                                 Image(nsImage: icon)
                                     .resizable()
                                     .interpolation(.high)
@@ -430,10 +439,22 @@ struct MenuBarPanelView: View {
         return L10n.t(battery.isOnACPower == false ? "menupanel.on_battery" : "menupanel.unavailable")
     }
 
-    private func processIcon(_ pid: Int) -> NSImage? {
+    private static let processIconCache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 64
+        return c
+    }()
+
+    private func processIcon(_ pid: Int, name: String) -> NSImage? {
+        let key = "\(pid):\(name)" as NSString
+        if let hit = Self.processIconCache.object(forKey: key) {
+            return hit
+        }
         guard let pid32 = pid_t(exactly: pid),
-              let app = NSRunningApplication(processIdentifier: pid32) else { return nil }
-        return app.icon
+              let app = NSRunningApplication(processIdentifier: pid32),
+              let icon = app.icon else { return nil }
+        Self.processIconCache.setObject(icon, forKey: key)
+        return icon
     }
 
     private func percent(_ value: Double) -> String { String(format: "%.0f%%", value * 100) }

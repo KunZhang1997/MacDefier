@@ -108,6 +108,9 @@ final class PetPackStore: ObservableObject {
         #endif
     }
 
+    private var loadTask: Task<Void, Never>?
+    private var loadGeneration: UInt64 = 0
+
     private init() {
         activePackId = UserDefaults.standard.string(forKey: Keys.active)
         reload()
@@ -118,7 +121,41 @@ final class PetPackStore: ObservableObject {
         return packs.first { $0.id == id }
     }
 
+    /// Non-blocking refresh off @MainActor; monotonic generation prevents stale startup loads
+    /// from overwriting subsequent imports or deletions.
     func reload() {
+        loadTask?.cancel()
+        loadGeneration &+= 1
+        let gen = loadGeneration
+        let root = rootURL
+        loadTask = Task { [weak self] in
+            let loaded = await Task.detached(priority: .utility) {
+                Self.loadPacks(from: root)
+            }.value
+            guard !Task.isCancelled, let self, self.loadGeneration == gen else { return }
+            self.packs = loaded
+            if let id = self.activePackId, !self.packs.contains(where: { $0.id == id }) {
+                self.activePackId = nil
+            }
+        }
+    }
+
+    private func reloadNowAsync() async {
+        loadTask?.cancel()
+        loadGeneration &+= 1
+        let gen = loadGeneration
+        let root = rootURL
+        let loaded = await Task.detached(priority: .utility) {
+            Self.loadPacks(from: root)
+        }.value
+        guard loadGeneration == gen else { return }
+        packs = loaded
+        if let id = activePackId, !packs.contains(where: { $0.id == id }) {
+            activePackId = nil
+        }
+    }
+
+    private nonisolated static func loadPacks(from rootURL: URL) -> [PetPack] {
         let fm = FileManager.default
         try? fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
         var list: [PetPack] = []
@@ -127,21 +164,19 @@ final class PetPackStore: ObservableObject {
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
         ) else {
-            packs = []
-            return
+            return []
         }
+        let decoder = JSONDecoder()
         for dir in dirs {
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { continue }
             let jsonURL = dir.appendingPathComponent("pet.json")
             guard let data = try? Data(contentsOf: jsonURL),
-                  var manifest = try? JSONDecoder().decode(PetPackManifest.self, from: data) else { continue }
+                  var manifest = try? decoder.decode(PetPackManifest.self, from: data) else { continue }
             let sheetName = manifest.spritesheetPath.isEmpty ? "spritesheet.png" : manifest.spritesheetPath
             let sheetURL = dir.appendingPathComponent(sheetName)
             guard fm.fileExists(atPath: sheetURL.path) else { continue }
 
-            // Prefer author grid. If missing, try conservative inference (near-square cells ≥160px).
-            // Never keep absurd tiny tiles (e.g. 16×22 @ 96px).
             if manifest.columns == nil || manifest.rows == nil {
                 if let inferred = Self.inferGrid(sheetURL: sheetURL) {
                     manifest.columns = inferred.cols
@@ -173,7 +208,6 @@ final class PetPackStore: ObservableObject {
                     }
                 }
             }
-            // Default mood map when multi-frame
             guard let cells = PetManifestSafety.cellCount(
                 columns: manifest.columns ?? 1,
                 rows: manifest.rows ?? 1
@@ -188,12 +222,7 @@ final class PetPackStore: ObservableObject {
             }
             list.append(PetPack(manifest: manifest, directory: dir, spritesheetURL: sheetURL))
         }
-        packs = list.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
-
-        // Drop stale active id
-        if let id = activePackId, !packs.contains(where: { $0.id == id }) {
-            activePackId = nil
-        }
+        return list.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
     }
 
     /// Import a .zip without blocking MainActor. Validation and extraction run
@@ -204,7 +233,8 @@ final class PetPackStore: ObservableObject {
         let pack = try await Task.detached(priority: .utility) {
             try Self.prepareAndInstall(zipURL: zipURL, rootURL: root)
         }.value
-        reload()
+        PetPackFrameCache.clear()
+        await reloadNowAsync()
         activePackId = pack.id
         guard let installed = packs.first(where: { $0.id == pack.id }) else {
             throw PetPackError.importFailed
@@ -344,7 +374,11 @@ final class PetPackStore: ObservableObject {
         } else {
             try encoded.write(to: destJSON)
         }
-        try fm.copyItem(at: sheetURL, to: destSheet)
+        do {
+            try fm.moveItem(at: sheetURL, to: destSheet)
+        } catch {
+            try fm.copyItem(at: sheetURL, to: destSheet)
+        }
         try Task.checkCancellation()
 
         try fm.moveItem(at: staged, to: dest)
@@ -364,8 +398,12 @@ final class PetPackStore: ObservableObject {
         }
         var trashedURL: NSURL?
         try FileManager.default.trashItem(at: dest, resultingItemURL: &trashedURL)
+        // Purge cached decoded frames/sheets for the removed pack so re-importing the same ID
+        // never displays stale graphics or retains deleted bitmaps in memory.
+        PetPackFrameCache.clear()
         // Selection changes only after the recoverable move succeeded.
         if activePackId == safe || activePackId == id { activePackId = nil }
+        packs.removeAll { $0.id == safe || $0.id == id }
         reload()
     }
 
@@ -414,12 +452,13 @@ final class PetPackStore: ObservableObject {
     // MARK: - Grid inference
 
     // Prefer near-square cells in 160…400px range; avoid micro tiles.
+    // Reads image dimensions from header metadata via ImageIO without decoding full pixel buffers.
     nonisolated static func inferGrid(sheetURL: URL) -> (cols: Int, rows: Int, fw: Int, fh: Int)? {
-        guard let img = NSImage(contentsOf: sheetURL),
-              let rep = img.representations.compactMap({ $0 as? NSBitmapImageRep }).first
-                ?? img.tiffRepresentation.flatMap({ NSBitmapImageRep(data: $0) }) else { return nil }
-        let w = rep.pixelsWide
-        let h = rep.pixelsHigh
+        guard let src = CGImageSourceCreateWithURL(sheetURL as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue
+        else { return nil }
         guard w > 64, h > 64 else { return nil }
 
         var best: (cols: Int, rows: Int, fw: Int, fh: Int, score: Double)?

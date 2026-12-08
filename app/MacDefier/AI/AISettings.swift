@@ -208,6 +208,31 @@ public enum AISettingsStore {
     private static var keysMemory: [String: String]?
     private static var keysMemoryPersisted = false
     private static var keysReadFailed = false
+    private static var settingsCache: AISettings?
+    private static var cacheGeneration: UInt64 = 0
+    private static let cacheObserver: Void = {
+        NotificationCenter.default.addObserver(
+            forName: .macDefierAISettingsDidChange,
+            object: nil,
+            queue: nil
+        ) { _ in
+            invalidateCache()
+        }
+        NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: UserDefaults.standard,
+            queue: nil
+        ) { _ in
+            invalidateCache()
+        }
+    }()
+
+    public static func invalidateCache() {
+        keysLock.lock()
+        settingsCache = nil
+        cacheGeneration &+= 1
+        keysLock.unlock()
+    }
 
     private static func keychainAccount(forProfile id: String) -> String {
         legacyAccountPrefix + id
@@ -222,8 +247,10 @@ public enum AISettingsStore {
         }
         keysLock.unlock()
 
-        // 1) 新 blob（优先）
-        if let raw = Keychain.get(service: keychainService, account: keychainKeysBlobAccount),
+        // 1) 新 blob（优先）；严格检查 OSStatus，钥匙串锁屏/取消时绝不缓存失败态或误走旧迁移
+        let blobResult = Keychain.read(service: keychainService, account: keychainKeysBlobAccount)
+        if blobResult.status == errSecSuccess,
+           let raw = blobResult.value,
            let dict = try? JSONDecoder().decode([String: String].self, from: Data(raw.utf8)) {
             keysLock.lock()
             keysMemory = dict
@@ -231,6 +258,12 @@ public enum AISettingsStore {
             keysReadFailed = false
             keysLock.unlock()
             return dict
+        }
+        if blobResult.status != errSecItemNotFound {
+            keysLock.lock()
+            keysReadFailed = true
+            keysLock.unlock()
+            return [:]
         }
 
         // 2) 旧格式迁移（可能仍弹 1×档案数；有数据才写 blob，避免「点取消」写成空包锁死）
@@ -304,7 +337,21 @@ public enum AISettingsStore {
     }
 
     public static func load() -> AISettings {
-        load(from: suite, loadAPIKeys: { loadAllAPIKeys(profileIDs: $0) })
+        _ = cacheObserver
+        keysLock.lock()
+        if let cached = settingsCache, !keysReadFailed {
+            keysLock.unlock()
+            return cached
+        }
+        let gen = cacheGeneration
+        keysLock.unlock()
+        let loaded = load(from: suite, loadAPIKeys: { loadAllAPIKeys(profileIDs: $0) })
+        keysLock.lock()
+        if cacheGeneration == gen && !keysReadFailed {
+            settingsCache = loaded
+        }
+        keysLock.unlock()
+        return loaded
     }
 
     /// Dependency boundary for isolated persistence regression tests.
@@ -396,6 +443,8 @@ public enum AISettingsStore {
 
     @discardableResult
     public static func save(_ s: AISettings) -> Bool {
+        invalidateCache()
+        defer { invalidateCache() }
         var s = s
         if let norm = AIEndpointPolicy.normalizedBaseURLString(s.baseURL) {
             s.baseURL = norm
@@ -498,6 +547,8 @@ public enum AISettingsStore {
     /// failure can never erase credentials.
     @discardableResult
     public static func deleteAPIKey(profileID: String, removeLegacy: Bool = true) -> Bool {
+        invalidateCache()
+        defer { invalidateCache() }
         var dict = loadAllAPIKeys(profileIDs: [profileID])
         keysLock.lock()
         let readFailed = keysReadFailed

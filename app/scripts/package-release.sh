@@ -10,8 +10,9 @@
 # 工程在 iCloud Desktop 时，在本地缓存目录构建，避免 xcodebuild 卡死。
 set -euo pipefail
 
-VER="${1:-0.19}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+DEFAULT_VER="$(awk -F'"' '/MARKETING_VERSION:/ {print $2; exit}' "$ROOT/app/project.yml" 2>/dev/null || true)"
+VER="${1:-${DEFAULT_VER:-0.22}}"
 LIFECYCLE="$ROOT/app/scripts/single_app_build.py"
 if [[ "${SINGLE_APP_PRODUCT:-}" != MacDefier ]]; then
   exec python3 "$LIFECYCLE" run /bin/bash "$0" "$@"
@@ -37,7 +38,7 @@ sign_nested_code() {
     fi
     codesign --force --options runtime --timestamp --preserve-metadata=entitlements \
       --sign "$identity" "$bin"
-  done < <(find "$staged_app/Contents" -type f \( -perm -111 -o -name '*.dylib' \) -print0)
+  done < <(find "$staged_app/Contents" -type f \( -perm +111 -o -name '*.dylib' \) -print0)
   while IFS= read -r -d '' bundle; do
     codesign --force --options runtime --timestamp --preserve-metadata=entitlements \
       --sign "$identity" "$bundle"
@@ -103,6 +104,8 @@ echo "==> [1/8] rsync vault app → cache (avoid iCloud xcodebuild hang)"
 rsync -a --delete \
   --exclude '.macdefier-*' \
   --exclude '.build' --exclude 'build' --exclude 'DerivedData' \
+  --exclude 'tools/PetSnapshot/.build' \
+  --exclude 'Vendor/ZIPFoundation/Tests' \
   --exclude '.git' --exclude '*.xcodeproj/project.xcworkspace/xcuserdata' \
   --exclude '*.xcodeproj/xcuserdata' \
   "$VAULT_APP/" "$CACHE/"
@@ -258,6 +261,12 @@ spctl -a -vv -t open --context context:primary-signature "$DMG_OUT_LOCAL"
 
 ditto "$DMG_OUT_LOCAL" "$DMG_OUT"
 ditto "$ZIP_OUT_LOCAL" "$ZIP_OUT"
+# Archive Release dSYMs so post-release crash logs remain symbolizable even with stripped binaries.
+RELEASE_PRODUCTS="$CACHE/DerivedData/Build/Products/Release"
+DSYM_ZIP="$DIST_REL/MacDefier-${VER}-dSYMs.zip"
+if find "$RELEASE_PRODUCTS" -maxdepth 1 -name '*.dSYM' -print -quit | grep -q .; then
+  (cd "$RELEASE_PRODUCTS" && zip -ry "$DSYM_ZIP" ./*.dSYM >/dev/null)
+fi
 # Sign the final stapled/copied DMG, never an intermediate archive or its tag name.
 "$VAULT_APP/scripts/generate-update-feed.sh" "$DMG_OUT" "$VER" "$DIST_REL"
 rm -rf "$DMG_STAGE" "$ZIP_FOR_NOTARY"

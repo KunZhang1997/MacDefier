@@ -151,11 +151,134 @@ final class ProcessFamilyInspectorTests: XCTestCase {
     func testLiveCaptureProducesPositiveFamiliesAndRejectsSelfTermination() {
         let families = ProcessFamilyInspector.capture(querySimulators: false, limit: 12)
         XCTAssertFalse(families.isEmpty)
-        XCTAssertTrue(families.allSatisfy { $0.processCount >= 1 && $0.footprintBytes >= 0 })
+        XCTAssertTrue(families.allSatisfy { $0.processCount >= 1 && $0.footprintBytes >= 0 && !$0.members.isEmpty })
 
         // Terminating our own PID or a non-automated process must be refused.
         if let selfIdentity = MonitoredProcessIdentity.read(pid: getpid()) {
             XCTAssertEqual(AutomatedBrowserExit.terminate(selfIdentity), .unavailable)
         }
+    }
+
+    func testSubprocessClassifierMapsAllHumanRolesAndProtectsSystemAndSelf() {
+        let appPath = "/Applications/Antigravity.app"
+        let mainExec = "/Applications/Antigravity.app/Contents/MacOS/Antigravity"
+        let helperExec = "/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper"
+        let rendererExec = "/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper (Renderer).app/Contents/MacOS/Antigravity Helper (Renderer)"
+        let pluginExec = "/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper (Plugin).app/Contents/MacOS/Antigravity Helper (Plugin)"
+        let lspExec = "/Applications/Antigravity.app/Contents/Resources/app/extensions/antigravity/bin/language_server_macos_arm"
+        let bid = "com.google.antigravity"
+
+        XCTAssertEqual(ProcessSubprocessClassifier.classify(
+            executablePath: mainExec, appPath: appPath, bundleID: bid, mainExecutablePath: mainExec,
+            arguments: [mainExec], isRegularUserApp: true, isAutomatedBrowser: false,
+            uid: 501, currentUID: 501, pid: 47485, currentPID: 1000
+        ), .mainApp)
+
+        XCTAssertEqual(ProcessSubprocessClassifier.classify(
+            executablePath: helperExec, appPath: appPath, bundleID: bid, mainExecutablePath: mainExec,
+            arguments: [helperExec, "--type=gpu-process"], isRegularUserApp: false, isAutomatedBrowser: false,
+            uid: 501, currentUID: 501, pid: 11458, currentPID: 1000
+        ), .gpuHelper)
+
+        XCTAssertEqual(ProcessSubprocessClassifier.classify(
+            executablePath: rendererExec, appPath: appPath, bundleID: bid, mainExecutablePath: mainExec,
+            arguments: [rendererExec, "--type=renderer"], isRegularUserApp: false, isAutomatedBrowser: false,
+            uid: 501, currentUID: 501, pid: 47510, currentPID: 1000
+        ), .rendererHelper)
+
+        XCTAssertEqual(ProcessSubprocessClassifier.classify(
+            executablePath: lspExec, appPath: appPath, bundleID: bid, mainExecutablePath: mainExec,
+            arguments: [lspExec], isRegularUserApp: false, isAutomatedBrowser: false,
+            uid: 501, currentUID: 501, pid: 47502, currentPID: 1000
+        ), .languageServer)
+
+        XCTAssertEqual(ProcessSubprocessClassifier.classify(
+            executablePath: helperExec, appPath: appPath, bundleID: bid, mainExecutablePath: mainExec,
+            arguments: [helperExec, "--type=utility", "--utility-sub-type=network.mojom.NetworkService"],
+            isRegularUserApp: false, isAutomatedBrowser: false,
+            uid: 501, currentUID: 501, pid: 47492, currentPID: 1000
+        ), .networkService)
+
+        XCTAssertEqual(ProcessSubprocessClassifier.classify(
+            executablePath: helperExec, appPath: appPath, bundleID: bid, mainExecutablePath: mainExec,
+            arguments: [helperExec, "--type=utility", "--utility-sub-type=audio.mojom.AudioService"],
+            isRegularUserApp: false, isAutomatedBrowser: false,
+            uid: 501, currentUID: 501, pid: 47520, currentPID: 1000
+        ), .mediaService)
+
+        XCTAssertEqual(ProcessSubprocessClassifier.classify(
+            executablePath: pluginExec, appPath: appPath, bundleID: bid, mainExecutablePath: mainExec,
+            arguments: [pluginExec, "--type=utility"], isRegularUserApp: false, isAutomatedBrowser: false,
+            uid: 501, currentUID: 501, pid: 47530, currentPID: 1000
+        ), .extensionOrPlugin)
+
+        XCTAssertEqual(ProcessSubprocessClassifier.classify(
+            executablePath: helperExec, appPath: appPath, bundleID: bid, mainExecutablePath: mainExec,
+            arguments: [helperExec, "--type=utility"], isRegularUserApp: false, isAutomatedBrowser: false,
+            uid: 501, currentUID: 501, pid: 47531, currentPID: 1000
+        ), .utilityHelper)
+
+        XCTAssertEqual(ProcessSubprocessClassifier.classify(
+            executablePath: "/Applications/Ollama.app/Contents/Resources/llama-server",
+            appPath: "/Applications/Ollama.app", bundleID: "com.electron.ollama",
+            mainExecutablePath: "/Applications/Ollama.app/Contents/MacOS/Ollama",
+            arguments: ["llama-server"], isRegularUserApp: false, isAutomatedBrowser: false,
+            uid: 501, currentUID: 501, pid: 1402, currentPID: 1000
+        ), .backgroundWorker)
+
+        XCTAssertEqual(ProcessSubprocessClassifier.classify(
+            executablePath: "/System/Library/CoreServices/WindowServer",
+            appPath: nil, bundleID: "com.apple.WindowServer", mainExecutablePath: nil,
+            arguments: [], isRegularUserApp: false, isAutomatedBrowser: false,
+            uid: 88, currentUID: 501, pid: 164, currentPID: 1000
+        ), .systemService)
+
+        XCTAssertEqual(ProcessSubprocessClassifier.classify(
+            executablePath: "/Applications/MacDefier.app/Contents/MacOS/MacDefier",
+            appPath: "/Applications/MacDefier.app", bundleID: "com.macdefier.app",
+            mainExecutablePath: "/Applications/MacDefier.app/Contents/MacOS/MacDefier",
+            arguments: [], isRegularUserApp: true, isAutomatedBrowser: false,
+            uid: 501, currentUID: 501, pid: 1000, currentPID: 1000
+        ), .systemService)
+    }
+
+    func testProcessRuntimeElapsedSecondsComputesMultiDayAndClampsFuture() {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let threeDaysFourHoursAgo = UInt64(1_750_000_000 - (3 * 86_400 + 4 * 3600))
+        let futureStart = UInt64(1_750_000_000 + 120)
+
+        let id = MonitoredProcessIdentity(
+            pid: 47510,
+            startSeconds: threeDaysFourHoursAgo,
+            startMicroseconds: 0,
+            executable: "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+            appPath: "/Applications/Antigravity.app",
+            bundleID: "com.google.antigravity",
+            ownerName: "Antigravity"
+        )
+        XCTAssertEqual(id.elapsedSeconds(at: now), Double(3 * 86_400 + 4 * 3600), accuracy: 1.0)
+
+        let futureMember = ProcessFamilyMember(pid: 99, name: "future", role: .backgroundWorker, startSeconds: futureStart)
+        XCTAssertEqual(futureMember.elapsedSeconds(at: now), 0)
+
+        let fam = ProcessFamilySummary(
+            id: "app:/Applications/Antigravity.app",
+            name: "Antigravity",
+            kind: .userApp,
+            processCount: 20,
+            footprintBytes: 4_000_000_000,
+            cpuUsage: 120,
+            oldestStartSeconds: threeDaysFourHoursAgo
+        )
+        XCTAssertEqual(fam.oldestElapsedSeconds(at: now) ?? 0, Double(3 * 86_400 + 4 * 3600), accuracy: 1.0)
+
+        let gpuFam = GPUAppFamilyUsage(
+            id: "app:/Applications/Antigravity.app",
+            name: "Antigravity",
+            processCount: 2,
+            usage: 77,
+            oldestStartSeconds: threeDaysFourHoursAgo
+        )
+        XCTAssertEqual(gpuFam.oldestElapsedSeconds(at: now) ?? 0, Double(3 * 86_400 + 4 * 3600), accuracy: 1.0)
     }
 }

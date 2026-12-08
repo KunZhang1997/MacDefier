@@ -5,6 +5,8 @@ import CleanupKit
 import MonitorKit
 
 enum SoftwareAIScan {
+    @MainActor private static var lastNarrativeWasFallback = false
+
     @MainActor
     static var isConfigured: Bool {
         let s = AISettingsStore.load()
@@ -97,9 +99,23 @@ enum SoftwareAIScan {
         monitor: MonitorService,
         useAI: Bool
     ) async {
-        guard useAI, isConfigured else { return }
-        let hasNarrative = !(service.aiNarrative ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if hasNarrative, service.hasFreshInventory { return }
+        guard useAI, isConfigured, !service.isAIEnriching else { return }
+        let trimmedNarrative = (service.aiNarrative ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let disksForCheck = monitor.snapshot.disks.physical.isEmpty
+            ? monitor.snapshot.disks
+            : monitor.snapshot.disks.physical
+        let diskTightForCheck = DiagnosticScore.isSystemDiskTight(disksForCheck)
+        let isRuleText = trimmedNarrative == ruleFallback(service: service, diskTight: diskTightForCheck).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Do not lock out retries when the previous attempt fell back to rule text on error.
+        if !trimmedNarrative.isEmpty, !lastNarrativeWasFallback, !isRuleText, service.hasFreshInventory { return }
+        // Give the fast background bundle-size queue a brief window so AI sees measured sizes instead of 0 B.
+        if service.isSizingApps {
+            let deadline = Date().addingTimeInterval(3.5)
+            while service.isSizingApps && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                if Task.isCancelled { return }
+            }
+        }
         service.beginAIEnrichment()
 
         let disks = monitor.snapshot.disks.physical.isEmpty
@@ -179,7 +195,7 @@ enum SoftwareAIScan {
                 messages: [AIMessage(role: .user, content: prompt)],
                 settings: settings,
                 intensity: .standard,
-                systemExtra: systemExtra
+                systemOverride: systemExtra
             )
             let pack = DefierActionParser.parse(from: reply.content)
             var text = DefierActionParser.userVisibleProse(pack.displayText)
@@ -236,15 +252,18 @@ enum SoftwareAIScan {
             }
 
             if text.isEmpty {
+                lastNarrativeWasFallback = true
                 service.finishAIEnrichment(
                     narrative: ruleFallback(service: service, diskTight: diskTight),
                     error: nil,
                     previewActions: actions
                 )
             } else {
+                lastNarrativeWasFallback = false
                 service.finishAIEnrichment(narrative: text, error: nil, previewActions: actions)
             }
         } catch {
+            lastNarrativeWasFallback = true
             service.finishAIEnrichment(
                 narrative: ruleFallback(service: service, diskTight: diskTight),
                 error: nil,

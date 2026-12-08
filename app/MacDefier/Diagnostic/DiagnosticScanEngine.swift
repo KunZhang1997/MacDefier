@@ -42,6 +42,9 @@ enum FindingAction: String, Sendable {
     case openSoftwareServices // 跳 AI 工具 → 后台服务
     case quitProcess          // 尝试结束进程（需 pid）
     case quitAutomatedBrowser // 尝试结束后台自动化/调试浏览器实例
+    case terminateRunawayRenderers // 精准结束失控空转渲染子进程（保住主窗口）
+    case resetGPUProcess      // 无损重置占满 GPU 的 Electron/Chromium GPU 渲染进程
+    case terminateBackgroundProcess // 结束经校验的第三方后台进程（如本地模型服务或失控脚本）
     case shutdownSimulators   // 关闭后台 Booted iOS 模拟器
     case openMister
     case none
@@ -62,6 +65,7 @@ struct DiagnosticFinding: Identifiable, Sendable, Equatable {
     let processPID: Int?
     let processName: String?
     let processIdentity: MonitoredProcessIdentity?
+    let runawayTargets: [RunawayProcessFinding]
     /// Deep link for uninstall (from AI actions)
     let appPath: String?
     let appBundleID: String?
@@ -81,6 +85,7 @@ struct DiagnosticFinding: Identifiable, Sendable, Equatable {
         processPID: Int? = nil,
         processName: String? = nil,
         processIdentity: MonitoredProcessIdentity? = nil,
+        runawayTargets: [RunawayProcessFinding] = [],
         appPath: String? = nil,
         appBundleID: String? = nil,
         serviceFocusLabel: String? = nil
@@ -98,6 +103,7 @@ struct DiagnosticFinding: Identifiable, Sendable, Equatable {
         self.processPID = processPID
         self.processName = processName
         self.processIdentity = processIdentity
+        self.runawayTargets = runawayTargets
         self.appPath = appPath
         self.appBundleID = appBundleID
         self.serviceFocusLabel = serviceFocusLabel
@@ -112,6 +118,7 @@ struct DiagnosticReport: Sendable {
     var trashBytes: UInt64
     var largeApps: [(name: String, bytes: UInt64)]
     var retainedProcessFamilies: [ProcessFamilySummary] = []
+    var retainedRunawayProcesses: [RunawayProcessFinding] = []
     var retainedUserServices: [UserLaunchAgentItem] = []
     var summaryLine: String
     var aiNarrative: String?
@@ -155,6 +162,7 @@ enum DiagnosticScanEngine {
         appSizesAvailable: Bool = true,
         cleanupIsPartial: Bool = false,
         retainedFamilies: [ProcessFamilySummary] = [],
+        retainedRunaways: [RunawayProcessFinding] = [],
         userServices: [UserLaunchAgentItem] = [],
         retainedScannedAt: Date = .distantPast,
         now: Date = Date()
@@ -171,6 +179,17 @@ enum DiagnosticScanEngine {
             if snapshot.hasFreshDiagnosticMetrics(at: now),
                ScanReusePolicy.isFresh(retainedScannedAt, ttl: ScanReusePolicy.diagnosticTTL) {
                 return retainedFamilies
+            }
+            return []
+        }()
+
+        let effectiveRunaways: [RunawayProcessFinding] = {
+            if snapshot.runawayProcessesAreFresh(at: now) {
+                return snapshot.runawayProcesses
+            }
+            if snapshot.hasFreshDiagnosticMetrics(at: now),
+               ScanReusePolicy.isFresh(retainedScannedAt, ttl: ScanReusePolicy.diagnosticTTL) {
+                return retainedRunaways
             }
             return []
         }()
@@ -466,6 +485,172 @@ enum DiagnosticScanEngine {
         }
 
         let automatedBrowserPIDs = Set(effectiveFamilies.filter { $0.kind == .automatedBrowser }.compactMap(\.rootPID))
+
+        // Suspected idle-burn runaway processes (sustained high CPU + near-zero disk output)
+        var reportedRunawayPIDs = Set<Int>()
+        var reportedRunawayAppPaths = Set<String>()
+        if !effectiveRunaways.isEmpty {
+            let rendererRunaways = effectiveRunaways.filter { $0.remediation == .terminateRendererSubprocess }
+            let groupedRenderers = Dictionary(grouping: rendererRunaways) { item in
+                item.identity.appPath ?? item.appName
+            }
+            for groupKey in groupedRenderers.keys.sorted() {
+                guard let items = groupedRenderers[groupKey], !items.isEmpty else { continue }
+                let sortedItems = items.sorted {
+                    if $0.cumulativeCPUSeconds != $1.cumulativeCPUSeconds { return $0.cumulativeCPUSeconds > $1.cumulativeCPUSeconds }
+                    return $0.identity.pid < $1.identity.pid
+                }
+                let appName = sortedItems[0].appName
+                let totalCPU = sortedItems.reduce(0.0) { $0 + $1.cpuUsage }
+                let maxBurn = sortedItems.map(\.cumulativeCPUSeconds).max() ?? 0
+                let maxDisk = sortedItems.map(\.diskTotalBytesPerSec).max() ?? 0
+                let cpuStr = String(format: "%.0f", totalCPU)
+                let burnStr = Format.cpuBurnDuration(maxBurn)
+                let ioStr = Format.rate(maxDisk)
+                for item in sortedItems {
+                    reportedRunawayPIDs.insert(Int(item.identity.pid))
+                    if let hostPID = item.hostRootPID { reportedRunawayPIDs.insert(hostPID) }
+                    if let ap = item.identity.appPath { reportedRunawayAppPaths.insert(ap) }
+                }
+                findings.append(DiagnosticFinding(
+                    id: "runaway-renderers-\(groupKey)",
+                    kind: .monitor,
+                    severity: .high,
+                    title: L10n.t("diag.find.runaway_renderers", appName, sortedItems.count),
+                    detail: L10n.t("diag.find.runaway_renderers_detail", sortedItems.count, cpuStr, burnStr, ioStr),
+                    metric: "\(cpuStr)%",
+                    action: .terminateRunawayRenderers,
+                    actionTitle: L10n.t("diag.act.quit_runaway_renderers_count", sortedItems.count),
+                    secondaryAction: .openMonitor,
+                    secondaryActionTitle: openMon,
+                    processPID: Int(sortedItems[0].identity.pid),
+                    processName: appName,
+                    processIdentity: sortedItems[0].identity,
+                    runawayTargets: sortedItems,
+                    appPath: sortedItems[0].identity.appPath,
+                    appBundleID: sortedItems[0].identity.bundleID
+                ))
+            }
+
+            for item in effectiveRunaways where item.remediation != .terminateRendererSubprocess {
+                let pidInt = Int(item.identity.pid)
+                let cpuStr = String(format: "%.0f", item.cpuUsage)
+                let burnStr = Format.cpuBurnDuration(item.cumulativeCPUSeconds)
+                let ioStr = Format.rate(item.diskTotalBytesPerSec)
+                switch item.remediation {
+                case .terminateRendererSubprocess:
+                    break
+                case .resetGPUProcess:
+                    reportedRunawayPIDs.insert(pidInt)
+                    if let hostPID = item.hostRootPID { reportedRunawayPIDs.insert(hostPID) }
+                    if let ap = item.identity.appPath { reportedRunawayAppPaths.insert(ap) }
+                    let gpuStr = String(format: "%.0f", item.gpuUsage)
+                    let gpuDur = Format.gpuDuration(item.cumulativeGPUSeconds)
+                    let memStr = Format.memoryBytes(item.footprintBytes)
+                    findings.append(DiagnosticFinding(
+                        id: "runaway-gpu-\(pidInt)",
+                        kind: .monitor,
+                        severity: .high,
+                        title: L10n.t("diag.find.runaway_gpu", item.appName),
+                        detail: L10n.t("diag.find.runaway_gpu_detail", gpuStr, gpuDur, memStr, pidInt),
+                        metric: "\(gpuStr)% GPU",
+                        action: .resetGPUProcess,
+                        actionTitle: L10n.t("diag.act.reset_gpu_process"),
+                        secondaryAction: .openMonitor,
+                        secondaryActionTitle: openMon,
+                        processPID: pidInt,
+                        processName: item.appName,
+                        processIdentity: item.identity,
+                        runawayTargets: [item],
+                        appPath: item.identity.appPath,
+                        appBundleID: item.identity.bundleID
+                    ))
+                case .terminateAutomatedBrowser:
+                    // Only suppress when the automatedBrowser family card already covers this root PID.
+                    if automatedBrowserPIDs.contains(pidInt) { continue }
+                    reportedRunawayPIDs.insert(pidInt)
+                    findings.append(DiagnosticFinding(
+                        id: "runaway-auto-browser-\(pidInt)",
+                        kind: .monitor,
+                        severity: .high,
+                        title: L10n.t("diag.find.auto_browser", item.appName),
+                        detail: L10n.t("diag.find.runaway_single_detail", cpuStr, burnStr, ioStr, pidInt),
+                        metric: "\(cpuStr)%",
+                        action: .quitAutomatedBrowser,
+                        actionTitle: L10n.t("diag.act.quit_auto_browser"),
+                        secondaryAction: .openMonitor,
+                        secondaryActionTitle: openMon,
+                        processPID: pidInt,
+                        processName: item.appName,
+                        processIdentity: item.identity,
+                        runawayTargets: [item],
+                        appPath: item.identity.appPath,
+                        appBundleID: item.identity.bundleID
+                    ))
+                case .quitApplication:
+                    reportedRunawayPIDs.insert(pidInt)
+                    if let ap = item.identity.appPath { reportedRunawayAppPaths.insert(ap) }
+                    let canQuit = isUserAppProcess(pid: pidInt)
+                    findings.append(DiagnosticFinding(
+                        id: "runaway-app-\(pidInt)",
+                        kind: .monitor,
+                        severity: .high,
+                        title: L10n.t("diag.find.runaway_app", item.appName),
+                        detail: L10n.t("diag.find.runaway_single_detail", cpuStr, burnStr, ioStr, pidInt),
+                        metric: "\(cpuStr)%",
+                        action: canQuit ? .quitProcess : .openMonitor,
+                        actionTitle: canQuit ? L10n.t("diag.act.quit_proc") : openMon,
+                        secondaryAction: canQuit ? .openMonitor : nil,
+                        secondaryActionTitle: canQuit ? openMon : nil,
+                        processPID: pidInt,
+                        processName: item.appName,
+                        processIdentity: item.identity,
+                        runawayTargets: [item],
+                        appPath: item.identity.appPath,
+                        appBundleID: item.identity.bundleID
+                    ))
+                case .terminateBackgroundProcess:
+                    reportedRunawayPIDs.insert(pidInt)
+                    findings.append(DiagnosticFinding(
+                        id: "runaway-bg-\(pidInt)",
+                        kind: .monitor,
+                        severity: .high,
+                        title: L10n.t("diag.find.runaway_proc", item.appName),
+                        detail: L10n.t("diag.find.runaway_single_detail", cpuStr, burnStr, ioStr, pidInt),
+                        metric: "\(cpuStr)%",
+                        action: .terminateBackgroundProcess,
+                        actionTitle: L10n.t("diag.act.terminate_bg_process"),
+                        secondaryAction: .openMonitor,
+                        secondaryActionTitle: openMon,
+                        processPID: pidInt,
+                        processName: item.appName,
+                        processIdentity: item.identity,
+                        runawayTargets: [item],
+                        appPath: item.identity.appPath,
+                        appBundleID: item.identity.bundleID
+                    ))
+                case .inspectOnly:
+                    reportedRunawayPIDs.insert(pidInt)
+                    findings.append(DiagnosticFinding(
+                        id: "runaway-proc-\(pidInt)",
+                        kind: .monitor,
+                        severity: .warn,
+                        title: L10n.t("diag.find.runaway_proc", item.appName),
+                        detail: L10n.t("diag.find.runaway_single_detail", cpuStr, burnStr, ioStr, pidInt),
+                        metric: "\(cpuStr)%",
+                        action: .openMonitor,
+                        actionTitle: openMon,
+                        processPID: pidInt,
+                        processName: item.appName,
+                        processIdentity: item.identity,
+                        runawayTargets: [item],
+                        appPath: item.identity.appPath,
+                        appBundleID: item.identity.bundleID
+                    ))
+                }
+            }
+        }
+
         var reportedSingleHogPID: Int?
         var reportedSingleHogAppPath: String?
         if snapshot.cpuIsFresh(at: now),
@@ -473,6 +658,8 @@ enum DiagnosticScanEngine {
            let hog = snapshot.topCPU.first,
            hog.usage >= 70,
            !automatedBrowserPIDs.contains(hog.pid),
+           !reportedRunawayPIDs.contains(hog.pid),
+           !(hog.identity?.appPath.map { reportedRunawayAppPaths.contains($0) } ?? false),
            isUserAppProcess(pid: hog.pid) {
             reportedSingleHogPID = hog.pid
             reportedSingleHogAppPath = hog.identity?.appPath
@@ -586,8 +773,9 @@ enum DiagnosticScanEngine {
                        bid == "com.macdefier.app" || bid.hasPrefix("com.macdefier.") {
                         continue
                     }
-                    let alreadyReportedCPU = (family.rootPID != nil && family.rootPID == reportedSingleHogPID)
+                    let alreadyReportedCPU = (family.rootPID != nil && (family.rootPID == reportedSingleHogPID || reportedRunawayPIDs.contains(family.rootPID!)))
                         || (reportedSingleHogAppPath != nil && family.appPath == reportedSingleHogAppPath)
+                        || (family.appPath.map { reportedRunawayAppPaths.contains($0) } ?? false)
                     let canQuit = family.rootPID.map(isUserAppProcess) ?? false
                     if !alreadyReportedCPU, family.processCount > 1, family.cpuUsage >= HealthThresholds.familyCPUHogUsage {
                         let cpuStr = String(format: "%.0f", family.cpuUsage)
@@ -677,6 +865,7 @@ enum DiagnosticScanEngine {
             // 对外/给 AI 的大应用体积用 totalBytes（包+严格相关数据），避免只报壳体积
             largeApps: topLarge.map { ($0.name, $0.totalBytes) },
             retainedProcessFamilies: effectiveFamilies,
+            retainedRunawayProcesses: effectiveRunaways,
             retainedUserServices: userServices,
             summaryLine: summary,
             aiNarrative: nil,
@@ -702,6 +891,7 @@ enum DiagnosticScanEngine {
             appSizesAvailable: false,
             cleanupIsPartial: previous.cleanupIsPartial,
             retainedFamilies: previous.retainedProcessFamilies,
+            retainedRunaways: previous.retainedRunawayProcesses,
             userServices: previous.retainedUserServices,
             retainedScannedAt: previous.scannedAt,
             now: now
@@ -756,7 +946,9 @@ enum DiagnosticScanEngine {
             : "?"
         let ruleIDs = findings
             .filter { !$0.id.hasPrefix("ai-") && $0.kind != .ok }
-            .map(\.id)
+            .map { f -> String in
+                f.runawayTargets.isEmpty ? f.id : "\(f.id)#\(f.runawayTargets.count)"
+            }
             .sorted()
             .joined(separator: ",")
         let activeSim = families.contains { $0.kind == .iosSimulator && ($0.hasActiveSimulatedOS || !$0.bootedSimulators.isEmpty) }
@@ -809,7 +1001,11 @@ enum DiagnosticScanEngine {
     static func contextText(for report: DiagnosticReport, snapshot: MonitorSnapshot) -> String {
         let isEN = AppLanguage.current.isEnglish
         var lines: [String] = []
-        lines.append(AIClient.monitorSnapshotTextSync(snapshot, fallbackFamilies: report.retainedProcessFamilies))
+        lines.append(AIClient.monitorSnapshotTextSync(
+            snapshot,
+            fallbackFamilies: report.retainedProcessFamilies,
+            fallbackRunaways: report.retainedRunawayProcesses
+        ))
         let junkStr = ByteCountFormatter.string(fromByteCount: Int64(report.junkBytes), countStyle: .file)
         lines.append(isEN
             ? "Estimated rebuildable caches/logs (excluding large app data): \(junkStr)"
@@ -851,7 +1047,11 @@ enum DiagnosticScanEngine {
 }
 
 extension AIClient {
-    static func monitorSnapshotTextSync(_ s: MonitorSnapshot, fallbackFamilies: [ProcessFamilySummary] = []) -> String {
+    static func monitorSnapshotTextSync(
+        _ s: MonitorSnapshot,
+        fallbackFamilies: [ProcessFamilySummary] = [],
+        fallbackRunaways: [RunawayProcessFinding] = []
+    ) -> String {
         let isEN = AppLanguage.current.isEnglish
         let sep = isEN ? "; " : "；"
         var lines: [String] = []
@@ -925,6 +1125,25 @@ extension AIClient {
             if !topFam.isEmpty {
                 lines.append(isEN ? "Top App Families by Memory: \(topFam)" : "软件进程族内存合账 Top：\(topFam)")
             }
+        }
+        let runaways = s.runawayProcessesAreFresh(at: now) ? s.runawayProcesses : fallbackRunaways
+        if !runaways.isEmpty {
+            let summary = runaways.prefix(8).map { item -> String in
+                if item.role == .gpuHelper && item.gpuUsage >= 50 {
+                    let gpuDur = Format.gpuDuration(item.cumulativeGPUSeconds)
+                    return isEN
+                        ? "\(item.appName) [gpuHelper PID \(item.identity.pid)] \(String(format: "%.0f", item.gpuUsage))% GPU, \(gpuDur) GPU time"
+                        : "\(item.appName)[gpuHelper PID \(item.identity.pid)] \(String(format: "%.0f", item.gpuUsage))% GPU，累计 GPU \(gpuDur)"
+                }
+                let burn = Format.cpuBurnDuration(item.cumulativeCPUSeconds)
+                let io = Format.rate(item.diskTotalBytesPerSec)
+                return isEN
+                    ? "\(item.appName) [\(item.role.rawValue) PID \(item.identity.pid)] \(String(format: "%.0f", item.cpuUsage))% CPU, burned \(burn), disk \(io)"
+                    : "\(item.appName)[\(item.role.rawValue) PID \(item.identity.pid)] \(String(format: "%.0f", item.cpuUsage))% CPU，累计烧核 \(burn)，磁盘 \(io)"
+            }.joined(separator: sep)
+            lines.append(isEN
+                ? "Suspected runaway processes (CPU/GPU): \(summary)"
+                : "疑似失控空转进程（CPU/GPU）：\(summary)")
         }
         return lines.isEmpty ? (isEN ? "(Monitoring data not ready yet)" : "（监控数据尚未就绪）") : lines.joined(separator: "\n")
     }

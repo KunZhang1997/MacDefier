@@ -17,8 +17,9 @@ struct UninstallSheet: View {
     @State private var confirm = false
     @State private var confirmForceQuit = false
     @State private var loadError: String?
+    @State private var needsPrivilegedHelperForMainApp = false
 
-    private var needsPrivilegedHelperForMainApp: Bool {
+    private static func computeNeedsPrivilegedHelper(app: InstalledApp) -> Bool {
         guard app.canTrashAppBundle, app.path.hasPrefix("/Applications/") else { return false }
         var st = stat()
         guard lstat(app.path, &st) == 0 else { return false }
@@ -107,6 +108,11 @@ struct UninstallSheet: View {
         .interactiveDismissDisabled(isWorking)
         .task {
             await UninstallHelperClient.shared.synchronizeRegistrationIfNeeded()
+            let targetApp = app
+            let needsHelper = await Task.detached(priority: .userInitiated) {
+                Self.computeNeedsPrivilegedHelper(app: targetApp)
+            }.value
+            needsPrivilegedHelperForMainApp = needsHelper
             await loadResiduals()
         }
         .confirmationDialog(

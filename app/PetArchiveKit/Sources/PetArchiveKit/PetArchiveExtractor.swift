@@ -43,10 +43,11 @@ public enum PetArchiveExtractor {
             try Task.checkCancellation()
             if Date() >= deadline { throw PetPackError.unzipTimedOut }
             try validateEntryMetadata(entry)
-            declaredUncompressed = declaredUncompressed &+ UInt64(entry.uncompressedSize)
-            if declaredUncompressed > Limit.expandedBytes {
+            let sum = declaredUncompressed.addingReportingOverflow(UInt64(entry.uncompressedSize))
+            if sum.overflow || sum.partialValue > Limit.expandedBytes {
                 throw PetPackError.expandedTooLarge
             }
+            declaredUncompressed = sum.partialValue
             entryList.append(entry)
             if entryList.count > Limit.entryCount {
                 throw PetPackError.tooManyEntries
@@ -107,11 +108,8 @@ public enum PetArchiveExtractor {
             throw PetPackError.unzipFailed
         }
 
-        // 全树审计：无 symlink、路径均在 root 内、仅 regular/dir
-        try auditExtractedTree(root: rootResolved, deadline: deadline)
-
-        // 全部图片元数据：任一超过 64 MP 失败
-        try validateAllImagesUnder(rootResolved, deadline: deadline)
+        // 单趟全树审计：无 symlink、路径均在 root 内、仅 regular/dir，并同步校验所有图片像素配额（≤64 MP）
+        try auditAndValidateExtractedTree(rootResolved: rootResolved, deadline: deadline)
         extractionSucceeded = true
     }
 
@@ -267,15 +265,14 @@ public enum PetArchiveExtractor {
                 throw PetPackError.unzipFailed
             }
         }
-        // 解析后仍须在 root 内（防中间目录被换 symlink）
+        // 解析后仍须在 root 内（防中间目录被换 symlink；root 已提前解析）
         let resolved = url.resolvingSymlinksInPath().standardizedFileURL
-        try assertPath(resolved, under: root.resolvingSymlinksInPath().standardizedFileURL)
+        try assertPath(resolved, under: root)
     }
 
-    /// M10-1 post-check：扫整棵树，拒 symlink / 逃逸；不仅扫图片。
-    private static func auditExtractedTree(root: URL, deadline: Date) throws {
+    /// M10-1 单趟全树审计 + 图片像素上限检查：拒 symlink / 逃逸 / 非普通文件 / >64 MP 图片。
+    private static func auditAndValidateExtractedTree(rootResolved: URL, deadline: Date) throws {
         let fm = FileManager.default
-        let rootResolved = root.resolvingSymlinksInPath().standardizedFileURL
         guard let en = fm.enumerator(
             at: rootResolved,
             includingPropertiesForKeys: [
@@ -283,11 +280,12 @@ public enum PetArchiveExtractor {
                 .isRegularFileKey,
                 .isDirectoryKey
             ],
-            options: [.skipsPackageDescendants]
+            options: []
         ) else {
             throw PetPackError.unzipFailed
         }
 
+        let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "tiff", "tif", "bmp", "heic"]
         for case let url as URL in en {
             try Task.checkCancellation()
             if Date() >= deadline { throw PetPackError.unzipTimedOut }
@@ -306,24 +304,13 @@ public enum PetArchiveExtractor {
             }
             let resolved = url.resolvingSymlinksInPath().standardizedFileURL
             try assertPath(resolved, under: rootResolved)
-        }
-    }
 
-    private static func validateAllImagesUnder(_ root: URL, deadline: Date) throws {
-        let fm = FileManager.default
-        guard let en = fm.enumerator(
-            at: root,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) else { return }
-
-        let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "tiff", "tif", "bmp", "heic"]
-        for case let url as URL in en {
-            try Task.checkCancellation()
-            if Date() >= deadline { throw PetPackError.unzipTimedOut }
-            let ext = url.pathExtension.lowercased()
-            guard imageExts.contains(ext) else { continue }
-            try validateImageMegapixels(at: url)
+            if isReg && !url.lastPathComponent.hasPrefix("._") {
+                let ext = url.pathExtension.lowercased()
+                if imageExts.contains(ext) {
+                    try validateImageMegapixels(at: url)
+                }
+            }
         }
     }
 

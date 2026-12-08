@@ -18,10 +18,16 @@ public enum ProtectedMediaRoots {
     }()
 
     public static func contains(_ path: String) -> Bool {
-        let p = AppDataLocations.normalize(path)
-        return list.contains { root in
-            let r = AppDataLocations.normalize(root)
-            return p == r || p.hasPrefix(r + "/")
+        containsNormalized(PathGate.normalize(path))
+    }
+
+    /// Always resolves media library roots live (no cross-call cache) so post-launch
+    /// relocated/symlinked libraries remain protected.
+    static func containsNormalized(_ resolvedPath: String) -> Bool {
+        for r in list {
+            let nr = PathGate.normalize(r)
+            if PathGate.hasComponentPrefix(resolvedPath, prefix: nr) { return true }
         }
+        return false
     }
 }

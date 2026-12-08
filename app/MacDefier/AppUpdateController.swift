@@ -1,9 +1,12 @@
 import AppKit
 import CleanupKit
 import Combine
+#if !MACDEFIER_MAS
 import Sparkle
+#endif
 import SwiftUI
 
+#if !MACDEFIER_MAS
 /// Sparkle owns signed downloads and replacement; its UI stays next to the top tab bar.
 /// All update checks, feeds, and packages strictly use the official website (kun97.tech).
 @MainActor
@@ -291,10 +294,57 @@ final class AppUpdateController: NSObject, ObservableObject, SPUUserDriver, SPUU
         else { intent = .none; cancellation = nil }
     }
 }
+#else
+/// Mac App Store builds receive updates through the App Store rather than Sparkle.
+@MainActor
+final class AppUpdateController: NSObject, ObservableObject {
+    static let shared = AppUpdateController()
+    static let officialWebsiteURL = URL(string: "https://kun97.tech/macdefier/")!
+    static let officialWebsiteDisplay = "kun97.tech/macdefier/"
+    static let officialFeedURL = URL(string: "https://kun97.tech/macdefier/releases/appcast.xml")!
+    static let officialHost = "kun97.tech"
+    static let officialReleasesPathPrefix = "/macdefier/releases/"
+
+    nonisolated static func isOfficialUpdateURL(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              components.host?.lowercased() == officialHost,
+              components.port == nil,
+              components.user == nil,
+              components.password == nil else {
+            return false
+        }
+        let path = components.percentEncodedPath
+        guard path.hasPrefix(officialReleasesPathPrefix),
+              !path.contains(".."),
+              !path.contains("//") else {
+            return false
+        }
+        let asset = String(path.dropFirst(officialReleasesPathPrefix.count))
+        guard !asset.isEmpty, !asset.contains("/") else { return false }
+        let lower = asset.lowercased()
+        return lower.hasSuffix(".dmg") || lower.hasSuffix(".zip")
+    }
+
+    @Published private(set) var stage: AppUpdateStage = .idle
+    @Published private(set) var errorDetail: String?
+
+    init(isProductionBuild: Bool = Bundle.main.bundleIdentifier == "com.macdefier.app",
+         startUpdate: ((AppUpdateController) throws -> Void)? = nil,
+         startInformationCheck: ((AppUpdateController) throws -> Void)? = nil,
+         now: @escaping () -> Date = Date.init) {
+        super.init()
+    }
+
+    func checkForUpdateIfNeeded() {}
+    func downloadAndInstall() {}
+    func cancel() {}
+}
+#endif
 
 struct UpdateDownloadControl: View {
     @ObservedObject private var updates = AppUpdateController.shared
-    @AppStorage(AppLanguage.storageKey) private var appLanguageRaw = AppLanguage.chinese.rawValue
+    @AppStorage(AppLanguage.storageKey) private var appLanguageRaw = AppLanguage.systemPreferred.rawValue
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false

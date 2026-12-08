@@ -82,20 +82,30 @@ final class OllamaModelManager: ObservableObject {
     private var operationID: UUID?
     private var downloadTask: Task<Void, Never>?
     private let session: URLSession
+    private let ownsSession: Bool
     private let prepareRuntime: (String, @escaping @MainActor (Stage) -> Void) async throws -> Void
 
     init(session: URLSession? = nil,
          prepareRuntime: @escaping (String, @escaping @MainActor (Stage) -> Void) async throws -> Void = {
              try await OllamaRuntime.ensureReady(endpoint: $0, onStage: $1)
          }) {
-        if let session { self.session = session }
-        else {
+        if let session {
+            self.session = session
+            self.ownsSession = false
+        } else {
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest = 120
             config.timeoutIntervalForResource = 86_400
             self.session = URLSession(configuration: config, delegate: OllamaLocalRedirectPolicy(), delegateQueue: nil)
+            self.ownsSession = true
         }
         self.prepareRuntime = prepareRuntime
+    }
+
+    deinit {
+        if ownsSession {
+            session.finishTasksAndInvalidate()
+        }
     }
 
     func installedName(_ name: String) -> String? {
@@ -227,12 +237,13 @@ final class OllamaModelManager: ObservableObject {
         var succeeded = false
         var lastReportedProgress: Double?
         var lastReportedTime = TimeInterval.zero
+        let decoder = JSONDecoder()
         for try await line in bytes.lines {
             try Task.checkCancellation()
             guard operationID == operation else { throw CancellationError() }
             if line.trimmingCharacters(in: .whitespaces).isEmpty { continue }
             guard let data = line.data(using: .utf8),
-                  let update = try? JSONDecoder().decode(Update.self, from: data) else {
+                  let update = try? decoder.decode(Update.self, from: data) else {
                 throw OllamaModelFailure.invalidResponse
             }
             if let error = update.error, !error.isEmpty { throw OllamaModelFailure.interrupted }

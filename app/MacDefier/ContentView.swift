@@ -8,7 +8,7 @@ struct ContentView: View {
     @ObservedObject private var nav = AppNavigator.shared
     @ObservedObject private var guide = UsageGuideState.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage(AppLanguage.storageKey) private var appLanguageRaw = AppLanguage.chinese.rawValue
+    @AppStorage(AppLanguage.storageKey) private var appLanguageRaw = AppLanguage.systemPreferred.rawValue
     @State private var commandPalettePresented = false
     private let routes: [AppRoute] = [.diagnostic, .cleanup, .aiTools, .diskMap, .software, .monitor, .settings]
 
@@ -48,7 +48,6 @@ struct ContentView: View {
         }
         .environment(\.layoutDirection, .leftToRight)
         .environment(\.locale, L10n.locale)
-        .tint(MDTheme.accent)
         .animation(nil, value: appLanguageRaw)
         .transaction { if reduceMotion { $0.animation = nil; $0.disablesAnimations = true } }
         .background {
@@ -57,6 +56,11 @@ struct ContentView: View {
             }
         }
         .onAppear { MonitorService.shared.setMonitorPageVisible(nav.route == .monitor) }
+        .onChange(of: appLanguageRaw) { _, _ in
+            // Always relocalize diagnostic findings on language switch, even when the pet overlay is hidden.
+            AppLanguage.invalidateCache()
+            DiagnosticScanService.shared.relocalizeForCurrentLanguage(monitor: MonitorService.shared)
+        }
         .onChange(of: nav.route) { _, route in
             MonitorService.shared.setMonitorPageVisible(route == .monitor)
         }
@@ -169,7 +173,7 @@ struct ContentView: View {
 /// High-frequency sampling is isolated from navigation and page state.
 struct WorkbenchLiveReadings: View {
     @EnvironmentObject private var monitor: MonitorService
-    @AppStorage(AppLanguage.storageKey) private var appLanguageRaw = AppLanguage.chinese.rawValue
+    @AppStorage(AppLanguage.storageKey) private var appLanguageRaw = AppLanguage.systemPreferred.rawValue
     var body: some View {
         // Expiry must update even when samplers pause while the window is inactive.
         GeometryReader { geometry in
@@ -184,20 +188,20 @@ struct WorkbenchLiveReadings: View {
 
     private func content(at now: Date, compact: Bool) -> some View {
         let snapshot = monitor.snapshot
-        return HStack(spacing: 0) {
-            metric("CPU", symbol: "cpu", value: snapshot.cpuIsFresh(at: now)
-                   ? String(format: "%.0f%%", (snapshot.cpu?.totalUsage ?? 0) * 100) : unavailable, compact: compact)
-            Divider().frame(height: 28)
-            metric(L10n.t("diag.kpi.memory"), symbol: "memorychip", value: memoryValue(at: now), compact: compact)
-            Divider().frame(height: 28)
-            metric(L10n.t("workbench.disk_free"), symbol: "internaldrive", value: diskValue(at: now), compact: compact)
-            Divider().frame(height: 28)
-            metric(L10n.t("diag.kpi.network"), symbol: "wifi", value: snapshot.networkIsFresh(at: now)
-                   ? snapshot.network.first.map { Format.rate($0.bytesInPerSec) } ?? unavailable : unavailable, compact: compact)
+        return MDCard(padding: 0) {
+            HStack(spacing: 0) {
+                metric("CPU", symbol: "cpu", value: snapshot.cpuIsFresh(at: now)
+                       ? String(format: "%.0f%%", (snapshot.cpu?.totalUsage ?? 0) * 100) : unavailable, compact: compact)
+                Rectangle().fill(MDTheme.separator).frame(width: 0.5, height: 28)
+                metric(L10n.t("diag.kpi.memory"), symbol: "memorychip", value: memoryValue(at: now), compact: compact)
+                Rectangle().fill(MDTheme.separator).frame(width: 0.5, height: 28)
+                metric(L10n.t("workbench.disk_free"), symbol: "internaldrive", value: diskValue(at: now), compact: compact)
+                Rectangle().fill(MDTheme.separator).frame(width: 0.5, height: 28)
+                metric(L10n.t("diag.kpi.network"), symbol: "wifi", value: snapshot.networkIsFresh(at: now)
+                       ? snapshot.network.first.map { Format.rate($0.bytesInPerSec) } ?? unavailable : unavailable, compact: compact)
+            }
+            .frame(height: 64)
         }
-        .frame(height: 64)
-        .background(MDTheme.surfaceInset)
-        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
     private func memoryValue(at now: Date) -> String {
         guard monitor.snapshot.ramIsFresh(at: now), let ram = monitor.snapshot.ram else { return unavailable }
@@ -212,12 +216,12 @@ struct WorkbenchLiveReadings: View {
     private func metric(_ title: String, symbol: String, value: String, compact: Bool) -> some View {
             HStack(spacing: 10) {
                 if !compact {
-                    Image(systemName: symbol).font(.system(size: 22))
-                        .foregroundStyle(MDTheme.secondary).accessibilityHidden(true)
+                    Image(systemName: symbol).font(.system(size: 18, weight: .regular))
+                        .foregroundStyle(MDTheme.tertiary).accessibilityHidden(true)
                 }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(.system(size: 11)).foregroundStyle(MDTheme.secondary)
-                    Text(value).font(.system(size: compact ? 16 : 20, weight: .semibold).monospacedDigit())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(MDTheme.secondary)
+                    Text(value).font(.system(size: compact ? 15 : 18, weight: .semibold).monospacedDigit())
                         .foregroundStyle(MDTheme.label).lineLimit(1).minimumScaleFactor(0.7)
                 }
                 .layoutPriority(1)

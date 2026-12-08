@@ -8,7 +8,7 @@ struct AIToolCleanupView: View {
     @StateObject private var software = SoftwareService.shared
     @StateObject private var scanAnimation = MDScanAnimationClock()
     @ObservedObject private var nav = AppNavigator.shared
-    @AppStorage(AppLanguage.storageKey) private var appLanguageRaw = AppLanguage.chinese.rawValue
+    @AppStorage(AppLanguage.storageKey) private var appLanguageRaw = AppLanguage.systemPreferred.rawValue
 
     @State private var expanded = Set<String>()
     @State private var manuallyCollapsed = Set<String>()
@@ -705,14 +705,18 @@ struct AIToolCleanupView: View {
                     Label(L10n.t("aitools.manage"), systemImage: "terminal")
                 }
             }
-            if !isCleaned && item.kind != .simulatorRuntime && FileManager.default.fileExists(atPath: item.path) {
+            if !isCleaned && item.kind != .simulatorRuntime {
                 Button {
-                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
+                    if FileManager.default.fileExists(atPath: item.path) {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
+                    }
                 } label: {
                     Label(L10n.t("diskmap.reveal"), systemImage: "folder")
                 }
                 Button {
-                    quickLookURL = URL(fileURLWithPath: item.path)
+                    if FileManager.default.fileExists(atPath: item.path) {
+                        quickLookURL = URL(fileURLWithPath: item.path)
+                    }
                 } label: {
                     Label(L10n.t("context.quick_look"), systemImage: "eye")
                 }
@@ -1234,12 +1238,12 @@ struct AIToolCleanupView: View {
                         serviceTrashTarget = item
                     }
                 }
-                if FileManager.default.fileExists(atPath: item.plistPath) {
-                    Button {
+                Button {
+                    if FileManager.default.fileExists(atPath: item.plistPath) {
                         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.plistPath)])
-                    } label: {
-                        Label(L10n.t("diskmap.reveal"), systemImage: "folder")
                     }
+                } label: {
+                    Label(L10n.t("diskmap.reveal"), systemImage: "folder")
                 }
                 Divider()
             }

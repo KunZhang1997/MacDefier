@@ -617,49 +617,12 @@ struct SettingsView: View {
 
     // MARK: - 分组 / 行（线画在行底部 overlay，绝不隔行丢线）
 
-    /// 菜单栏真实 icon 预览条；无监控时 = Mr. Defier 彩色脸
+    /// 菜单栏真实 icon 预览条；隔离观察 MonitorService，避免每秒重绘整张 SettingsView。
     private var menuBarIconPreviewRow: some View {
-        let snapshot = MonitorService.shared.snapshot
-        let cpu = menuBarShowCPU && snapshot.cpuIsFresh() ? snapshot.cpu?.totalUsage : nil
-        let ram = menuBarShowRAM && snapshot.ramIsFresh() ? snapshot.ram?.usage : nil
-        let pack = MenuBarIconRenderer.renderPack(cpu: cpu, ram: ram)
-        let image = pack.image
-        return HStack(alignment: .center, spacing: 12) {
-            Text(L10n.t("settings.menubar_preview"))
-                .font(.system(size: 13))
-                .foregroundStyle(MDTheme.label)
-                .lineLimit(1)
-            Spacer(minLength: 8)
-            HStack(spacing: 0) {
-                // 一律 monochrome template 预览（与真实菜单栏一致）
-                Image(nsImage: image)
-                    .renderingMode(.template)
-                    .foregroundStyle(Color.primary.opacity(0.92))
-                    .frame(width: pack.isTemplate && image.size.width <= 22 ? 22 : nil, height: 22)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-            }
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color(nsColor: .windowBackgroundColor).opacity(0.55))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(MDTheme.border.opacity(0.7), lineWidth: 0.5)
-            )
-            .id("mb-\(menuBarShowCPU)-\(menuBarShowRAM)-\(Int((cpu ?? -1) * 100))-\(Int((ram ?? -1) * 100))")
-            Button(L10n.t("menupanel.open_panel")) {
-                MenuBarController.shared.showPanel()
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .frame(maxWidth: .infinity, minHeight: 40)
-        .overlay(alignment: .bottom) {
-            MDRowSeparator(leading: 14)
-        }
+        SettingsMenuBarPreviewRow(
+            showCPU: menuBarShowCPU,
+            showRAM: menuBarShowRAM
+        )
     }
 
     private func settingsGroup<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -790,6 +753,7 @@ struct SettingsView: View {
                         size: art,
                         showsOnlineDot: false,
                         tracksLook: false,
+                        animates: false,
                         preferCustomPack: false
                     ) {}
                     .allowsHitTesting(false)
@@ -833,21 +797,7 @@ struct SettingsView: View {
                 petPackStore.selectPack(id: pack.id)
             } label: {
                 HStack(spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(MDTheme.surfaceInset)
-                            .frame(width: 40, height: 40)
-                        if let preview = pack.previewImage() {
-                            Image(nsImage: preview)
-                                .resizable()
-                                .interpolation(.high)
-                                .aspectRatio(contentMode: .fit)
-                                .frame(width: 34, height: 34)
-                        } else {
-                            Image(systemName: "photo")
-                                .foregroundStyle(MDTheme.secondary)
-                        }
-                    }
+                    SettingsPetPackPreviewThumb(pack: pack)
                     Text(pack.displayName)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(MDTheme.label)
@@ -1355,5 +1305,87 @@ private struct CloudProfilesSheet: View {
             activeId: draftActiveId,
             acknowledged: acknowledged
         ))
+    }
+}
+
+/// Isolated observer for live menu-bar preview so 1Hz MonitorService ticks never re-render SettingsView.
+private struct SettingsMenuBarPreviewRow: View {
+    @ObservedObject private var monitor = MonitorService.shared
+    let showCPU: Bool
+    let showRAM: Bool
+
+    var body: some View {
+        let snapshot = monitor.snapshot
+        let cpu = showCPU && snapshot.cpuIsFresh() ? snapshot.cpu?.totalUsage : nil
+        let ram = showRAM && snapshot.ramIsFresh() ? snapshot.ram?.usage : nil
+        let pack = MenuBarIconRenderer.renderPack(cpu: cpu, ram: ram)
+        let image = pack.image
+        return HStack(alignment: .center, spacing: 12) {
+            Text(L10n.t("settings.menubar_preview"))
+                .font(.system(size: 13))
+                .foregroundStyle(MDTheme.label)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            HStack(spacing: 0) {
+                Image(nsImage: image)
+                    .renderingMode(.template)
+                    .foregroundStyle(Color.primary.opacity(0.92))
+                    .frame(width: pack.isTemplate && image.size.width <= 22 ? 22 : nil, height: 22)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color(nsColor: .windowBackgroundColor).opacity(0.55))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(MDTheme.border.opacity(0.7), lineWidth: 0.5)
+            )
+            .id("mb-\(showCPU)-\(showRAM)-\(Int((cpu ?? -1) * 100))-\(Int((ram ?? -1) * 100))")
+            Button(L10n.t("menupanel.open_panel")) {
+                MenuBarController.shared.showPanel()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, minHeight: 40)
+        .overlay(alignment: .bottom) {
+            MDRowSeparator(leading: 14)
+        }
+    }
+}
+
+/// Async thumbnail loader for custom pet packs so opening Settings never decodes spritesheets on @MainActor.
+private struct SettingsPetPackPreviewThumb: View {
+    let pack: PetPack
+    @State private var image: NSImage?
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(MDTheme.surfaceInset)
+                .frame(width: 40, height: 40)
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 34, height: 34)
+            } else {
+                Image(systemName: "photo")
+                    .foregroundStyle(MDTheme.secondary)
+            }
+        }
+        .task(id: pack.id) {
+            let p = pack
+            let loaded = await Task.detached(priority: .utility) {
+                p.previewImage()
+            }.value
+            guard !Task.isCancelled else { return }
+            image = loaded
+        }
     }
 }

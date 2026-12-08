@@ -5,7 +5,7 @@ import AppKit
 @main
 struct MacDefierApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @AppStorage(AppLanguage.storageKey) private var languageRaw = AppLanguage.chinese.rawValue
+    @AppStorage(AppLanguage.storageKey) private var languageRaw = AppLanguage.systemPreferred.rawValue
 
     private var isIconExport: Bool {
         #if DEBUG
@@ -56,7 +56,9 @@ struct MacDefierApp: App {
 }
 
 private struct MainShellRootView: View {
-    @StateObject private var monitor = MonitorService.shared
+    // Pass singleton directly without @StateObject observation so 1Hz MonitorService ticks
+    // never invalidate the root shell view tree for non-Monitor routes.
+    private let monitor = MonitorService.shared
     @Environment(\.openWindow) private var openWindow
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
 

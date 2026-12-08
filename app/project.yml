@@ -43,6 +43,15 @@ targets:
       configs:
         Debug:
           PRODUCT_BUNDLE_IDENTIFIER: com.macdefier.app.dev.uninstall-helper
+        Release:
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_STYLE: all
+          STRIP_SWIFT_SYMBOLS: YES
+          DEAD_CODE_STRIPPING: YES
+          LLVM_LTO: YES_THIN
+          DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+          SWIFT_OPTIMIZATION_LEVEL: -O
     dependencies:
       - package: UninstallHelperKit
         product: UninstallHelperCore
@@ -73,6 +82,7 @@ targets:
           - "**/.DS_Store"
           - "**/README.md"
           - "**/*.zip"
+          - "Pet/Samples/**"
           # keep **/*.lproj and Localizable.strings
       - path: NOTICE
         buildPhase: resources
@@ -83,8 +93,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.macdefier.app
         PRODUCT_NAME: MacDefier
         PRODUCT_MODULE_NAME: MacDefier
-        MARKETING_VERSION: "0.22"
-        CURRENT_PROJECT_VERSION: "0.22"
+        MARKETING_VERSION: "0.23"
+        CURRENT_PROJECT_VERSION: "0.23"
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: MacDefier
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
@@ -112,6 +122,14 @@ targets:
           PRODUCT_BUNDLE_IDENTIFIER: com.macdefier.app
           PRODUCT_NAME: MacDefier
           ENABLE_HARDENED_RUNTIME: YES
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_STYLE: non-global
+          STRIP_SWIFT_SYMBOLS: YES
+          DEAD_CODE_STRIPPING: YES
+          LLVM_LTO: YES_THIN
+          DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+          SWIFT_OPTIMIZATION_LEVEL: -O
           # 正式发版由 package-release 注入 Developer ID；本地 Release 仍可 ad-hoc
     dependencies:
       - target: MacDefierUninstallHelper
@@ -124,8 +142,6 @@ targets:
         product: UninstallHelperClient
       - package: MonitorKit
       - package: CleanupKit
-      - package: ZIPFoundation
-        product: ZIPFoundation
       - package: PetArchiveKit
         product: PetArchiveKit
       - package: Sparkle

@@ -2,6 +2,7 @@
 // Run: cd app/PetArchiveKit && swift test
 
 import Foundation
+import ImageIO
 import XCTest
 import ZIPFoundation
 @testable import PetArchiveKit
@@ -302,5 +303,55 @@ final class PetArchiveExtractorTests: XCTestCase {
             XCTAssertEqual(error as? PetPackError, .corruptedArchive)
         }
         XCTAssertEqual((try? fm.contentsOfDirectory(atPath: dest.path)) ?? [], [])
+    }
+
+    // MARK: - Adversarial regressions (image bombs inside packages / dotfiles)
+
+    /// Builds a minimal 58-byte BMP header declaring oversized dimensions (e.g. 9000x9000 = 81 MP)
+    /// so ImageIO reports exact PixelWidth/PixelHeight without allocating a large pixel buffer.
+    private func makeOversizedBMPHeader(width: Int32, height: Int32) -> Data {
+        var bmp = [UInt8](repeating: 0, count: 54)
+        bmp[0] = 0x42; bmp[1] = 0x4D // "BM"
+        bmp[2] = 58                  // file size
+        bmp[10] = 54                 // pixel data offset
+        bmp[14] = 40                 // BITMAPINFOHEADER size
+        var wLE = width.littleEndian
+        var hLE = height.littleEndian
+        withUnsafeBytes(of: &wLE) { for i in 0..<4 { bmp[18 + i] = $0[i] } }
+        withUnsafeBytes(of: &hLE) { for i in 0..<4 { bmp[22 + i] = $0[i] } }
+        bmp[26] = 1                  // planes
+        bmp[28] = 24                 // bits per pixel
+        bmp.append(contentsOf: [0, 0, 0, 0])
+        return Data(bmp)
+    }
+
+    func testImageBombInsidePackageBundleAndHiddenDotfileRejected() throws {
+        let bombBMP = makeOversizedBMPHeader(width: 9_000, height: 9_000)
+
+        let pkgZip = try makeZip(named: "bundle-bomb.zip") { archive in
+            try addFile(archive, path: "evil.bundle/bomb.bmp", data: bombBMP)
+        }
+        let dest1 = try emptyDest()
+        XCTAssertThrowsError(try PetArchiveExtractor.extract(zipURL: pkgZip, to: dest1)) { error in
+            XCTAssertEqual(error as? PetPackError, .imageTooLarge)
+        }
+        XCTAssertEqual((try? fm.contentsOfDirectory(atPath: dest1.path)) ?? [], [])
+
+        let dotZip = try makeZip(named: "dot-bomb.zip") { archive in
+            try addFile(archive, path: ".bomb.bmp", data: bombBMP)
+        }
+        let dest2 = try emptyDest()
+        XCTAssertThrowsError(try PetArchiveExtractor.extract(zipURL: dotZip, to: dest2)) { error in
+            XCTAssertEqual(error as? PetPackError, .imageTooLarge)
+        }
+        XCTAssertEqual((try? fm.contentsOfDirectory(atPath: dest2.path)) ?? [], [])
+
+        // macOS AppleDouble resource fork files (._*) are still ignored.
+        let appleDoubleZip = try makeZip(named: "appledouble.zip") { archive in
+            try addFile(archive, path: "pet.json", data: Data("{}".utf8))
+            try addFile(archive, path: "._frame.bmp", data: Data([0x00, 0x05, 0x16, 0x07]))
+        }
+        let dest3 = try emptyDest()
+        XCTAssertNoThrow(try PetArchiveExtractor.extract(zipURL: appleDoubleZip, to: dest3))
     }
 }

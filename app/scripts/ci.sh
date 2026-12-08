@@ -63,7 +63,7 @@ run_verified_swift_test() {
   (cd "$pkg_dir" && swift test "$@" 2>&1 | tee "$test_log")
   local test_ec=${PIPESTATUS[0]}
   set -e
-  if grep -Eiq 'failed \(| error: |XCTAssert[^[:space:]]* failed|Test Case .* failed| Testhad failures|failures before|failed \([1-9]' "$test_log"; then
+  if grep -Eiq 'failed \(| error: |XCTAssert[^[:space:]]* failed|Test Case .* failed|Test had failures|failures before|failed \([1-9]' "$test_log"; then
     echo "==> $label tests reported failures (see log)" >&2
     rm -f "$test_log"
     exit 1
@@ -114,6 +114,8 @@ if [[ "$APP_DIR" == *"/Desktop/"* ]] || [[ "$APP_DIR" == *"Mobile Documents"* ]]
     --exclude '.build' --exclude 'build' --exclude 'DerivedData' \
     --exclude 'CleanupKit/.build' --exclude 'MonitorKit/.build' \
     --exclude 'PetArchiveKit/.build' --exclude 'UninstallHelperKit/.build' \
+    --exclude 'tools/PetSnapshot/.build' \
+    --exclude 'Vendor/ZIPFoundation/Tests' \
     "$APP_DIR/" "$BUILD_CACHE/"
   WORK_APP="$BUILD_CACHE"
 else
@@ -165,12 +167,14 @@ if grep -Eiq '\*\* TEST FAILED \*\*|Test Case .* failed|XCTAssert[^[:space:]]* f
 fi
 rm -f "$APP_TEST_LOG"
 
-echo "==> [9/9] App 全量构建（Debug + 双架构 Release）与打包资源校验"
+echo "==> [9/9] App 产物资源校验（复用 Debug 单测构建 + 双架构 Release 构建）"
 cd "$WORK_APP"
-xcodebuild -project MacDefier.xcodeproj -scheme MacDefier -configuration Debug \
-  -derivedDataPath build/DerivedData \
-  -destination 'platform=macOS' build \
-  CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
+if [[ ! -d "$WORK_APP/build/DerivedData/Build/Products/Debug/MacDefier-Dev.app" ]]; then
+  xcodebuild -project MacDefier.xcodeproj -scheme MacDefier -configuration Debug \
+    -derivedDataPath build/DerivedData \
+    -destination 'platform=macOS' build \
+    CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
+fi
 verify_app_bundle_resources "$WORK_APP/build/DerivedData/Build/Products/Debug/MacDefier-Dev.app" "Debug"
 
 python3 "$LIFECYCLE" cleanup "$WORK_APP/build"
@@ -183,13 +187,16 @@ xcodebuild -project MacDefier.xcodeproj -scheme MacDefier -configuration Release
 verify_app_bundle_resources "$WORK_APP/build/DerivedData/Build/Products/Release/MacDefier.app" "Release"
 
 RELEASE_BIN="$WORK_APP/build/DerivedData/Build/Products/Release/MacDefier.app/Contents/MacOS/MacDefier"
+RELEASE_DSYM_BIN="$WORK_APP/build/DerivedData/Build/Products/Release/MacDefier.app.dSYM/Contents/Resources/DWARF/MacDefier"
 RELEASE_ARCHS="$(lipo -archs "$RELEASE_BIN")"
 if [[ "$RELEASE_ARCHS" != *"arm64"* || "$RELEASE_ARCHS" != *"x86_64"* ]]; then
   echo "==> [Release] 双架构校验失败，当前架构：$RELEASE_ARCHS" >&2
   exit 1
 fi
-if nm "$RELEASE_BIN" 2>/dev/null | grep -q 'IconExport'; then
-  echo "==> [Release] IconExport 调试符号未隔离出正式包" >&2
+if nm "$RELEASE_BIN" 2>/dev/null | grep -q 'IconExport' \
+  || ([[ -f "$RELEASE_DSYM_BIN" ]] && nm "$RELEASE_DSYM_BIN" 2>/dev/null | grep -q 'IconExport') \
+  || strings "$RELEASE_BIN" 2>/dev/null | grep -q 'export-app-icon'; then
+  echo "==> [Release] IconExport 调试符号/参数未隔离出正式包" >&2
   exit 1
 fi
 

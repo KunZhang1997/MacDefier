@@ -138,11 +138,13 @@ struct MonitorHistoryPane: View {
     }
     private var trends: some View {
         let currentFrame = frame
+        let gapThreshold: TimeInterval = (event == nil && showDay) ? 120 : 15
         return VStack(alignment: .leading, spacing: 10) {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), spacing: 12)], spacing: 12) {
                 HistoryTrend(
                     title: "CPU · %",
                     frames: frames,
+                    gapThreshold: gapThreshold,
                     selection: $selectedTime,
                     color: MDTheme.chart1,
                     readout: currentFrame?.cpu.map { String(format: "%.1f%%", $0 * 100) },
@@ -151,6 +153,7 @@ struct MonitorHistoryPane: View {
                 HistoryTrend(
                     title: L10n.t("history.disk_rate"),
                     frames: frames,
+                    gapThreshold: gapThreshold,
                     selection: $selectedTime,
                     color: MDTheme.chart3,
                     readout: currentFrame?.disk.map { String(format: "%.1f MiB/s", ($0.read + $0.write) / 1_048_576) },
@@ -159,6 +162,7 @@ struct MonitorHistoryPane: View {
                 HistoryTrend(
                     title: L10n.t("history.swap_rate"),
                     frames: frames,
+                    gapThreshold: gapThreshold,
                     selection: $selectedTime,
                     color: MDTheme.chart4,
                     readout: currentFrame?.swapRate.map { String(format: "%.1f MiB/s", ($0.read + $0.write) / 1_048_576) },
@@ -167,6 +171,7 @@ struct MonitorHistoryPane: View {
                 HistoryTrend(
                     title: "GPU · %",
                     frames: frames,
+                    gapThreshold: gapThreshold,
                     selection: $selectedTime,
                     color: MDTheme.chart2,
                     readout: currentFrame.flatMap { $0.gpu.compactMap(\.utilization).max().map { String(format: "%.1f%%", $0 * 100) } },
@@ -175,6 +180,7 @@ struct MonitorHistoryPane: View {
                 HistoryTrend(
                     title: L10n.t("history.temperature"),
                     frames: frames,
+                    gapThreshold: gapThreshold,
                     selection: $selectedTime,
                     color: MDTheme.chart3,
                     readout: currentFrame.flatMap { $0.sensors.filter { $0.unit == "°C" }.map(\.value).max().map { String(format: "%.1f °C", $0) } },
@@ -183,6 +189,7 @@ struct MonitorHistoryPane: View {
                 HistoryTrend(
                     title: L10n.t("history.fan"),
                     frames: frames,
+                    gapThreshold: gapThreshold,
                     selection: $selectedTime,
                     color: MDTheme.chart1,
                     readout: currentFrame.flatMap { $0.sensors.filter { $0.unit.lowercased() == "rpm" }.map(\.value).max().map { String(format: "%.0f RPM", $0) } },
@@ -222,7 +229,7 @@ struct MonitorHistoryPane: View {
                     .accessibilityLabel(L10n.t("history.prev_frame"))
 
                     Menu {
-                        ForEach(frames) { item in
+                        ForEach(Self.boundedMenuFrames(from: frames, around: currentIndex)) { item in
                             Button {
                                 selectedTime = item.time
                             } label: {
@@ -413,32 +420,167 @@ struct MonitorHistoryPane: View {
             await ResourceMutationCoordinator.shared.release(lease)
         }
     }
+
+    /// Bounds the jump menu to at most ~80 evenly spaced + local window frames so 72h history
+    /// (4,320 frames) never instantiates thousands of SwiftUI Menu buttons on every scrub.
+    private static func boundedMenuFrames(
+        from frames: [MonitorHistoryFrame],
+        around currentIndex: Int?,
+        maxEntries: Int = 80
+    ) -> [MonitorHistoryFrame] {
+        guard frames.count > maxEntries else { return frames }
+        var indices = Set<Int>()
+        indices.reserveCapacity(maxEntries)
+        indices.insert(0)
+        indices.insert(frames.count - 1)
+        if let cur = currentIndex {
+            let lo = max(0, cur - 10)
+            let hi = min(frames.count - 1, cur + 10)
+            for i in lo...hi { indices.insert(i) }
+        }
+        let step = max(1, frames.count / max(1, maxEntries - indices.count))
+        var i = 0
+        while i < frames.count {
+            indices.insert(i)
+            i += step
+        }
+        return indices.sorted().map { frames[$0] }
+    }
+}
+
+/// Pure series builder for history charts — splits on true recording gaps and decimates
+/// per contiguous segment so minute-sampled (60s) retained views never turn blank or bridge gaps.
+enum HistoryTrendSeries {
+    struct Point: Identifiable, Equatable {
+        let time: Date
+        let value: Double
+        let segment: Int
+        let isIsolated: Bool
+        var id: Date { time }
+    }
+
+    struct Result: Equatable {
+        let points: [Point]
+        let maxValue: Double
+        let showMarkers: Bool
+    }
+
+    static func build(
+        frames: [MonitorHistoryFrame],
+        gapThreshold: TimeInterval,
+        maxPlotted: Int = 240,
+        value: (MonitorHistoryFrame) -> Double?
+    ) -> Result {
+        var segments: [[(time: Date, value: Double)]] = []
+        var currentSeg: [(time: Date, value: Double)] = []
+        var previousTime: Date?
+        var maxVal: Double = 0
+        var totalPoints = 0
+
+        let flushSegment = {
+            if !currentSeg.isEmpty {
+                segments.append(currentSeg)
+                currentSeg.removeAll(keepingCapacity: true)
+            }
+        }
+
+        for frame in frames {
+            if let prev = previousTime {
+                let dt = frame.time.timeIntervalSince(prev)
+                if dt > gapThreshold || dt <= 0 {
+                    flushSegment()
+                }
+            }
+            previousTime = frame.time
+            guard !frame.gap, let number = value(frame), number.isFinite else {
+                flushSegment()
+                continue
+            }
+            if number > maxVal { maxVal = number }
+            currentSeg.append((time: frame.time, value: number))
+            totalPoints += 1
+        }
+        flushSegment()
+
+        guard totalPoints > 0 else {
+            return Result(points: [], maxValue: 0, showMarkers: true)
+        }
+
+        if totalPoints <= maxPlotted {
+            var out: [Point] = []
+            out.reserveCapacity(totalPoints)
+            for (segIdx, seg) in segments.enumerated() {
+                let isolated = seg.count == 1
+                for item in seg {
+                    out.append(Point(time: item.time, value: item.value, segment: segIdx, isIsolated: isolated))
+                }
+            }
+            return Result(points: out, maxValue: maxVal, showMarkers: totalPoints <= 90)
+        }
+
+        // Decimate each contiguous segment independently so peaks/troughs and segment boundaries
+        // are preserved without ever bridging across a recording gap.
+        let totalBuckets = max(segments.count, maxPlotted / 2)
+        var out: [Point] = []
+        out.reserveCapacity(maxPlotted + segments.count * 2)
+
+        for (segIdx, seg) in segments.enumerated() {
+            if seg.count <= 2 {
+                let isolated = seg.count == 1
+                for item in seg {
+                    out.append(Point(time: item.time, value: item.value, segment: segIdx, isIsolated: isolated))
+                }
+                continue
+            }
+            let proportional = Int((Double(seg.count) / Double(totalPoints) * Double(totalBuckets)).rounded())
+            let segBuckets = max(1, min(seg.count / 2, proportional))
+            if seg.count <= segBuckets * 2 {
+                for item in seg {
+                    out.append(Point(time: item.time, value: item.value, segment: segIdx, isIsolated: false))
+                }
+                continue
+            }
+            let bucketSize = Double(seg.count) / Double(segBuckets)
+            for b in 0..<segBuckets {
+                let start = Int(Double(b) * bucketSize)
+                let end = (b == segBuckets - 1) ? seg.count : min(seg.count, Int(Double(b + 1) * bucketSize))
+                guard start < end else { continue }
+                var minIdx = start
+                var maxIdx = start
+                for idx in (start + 1)..<end {
+                    if seg[idx].value < seg[minIdx].value { minIdx = idx }
+                    if seg[idx].value > seg[maxIdx].value { maxIdx = idx }
+                }
+                if minIdx == maxIdx {
+                    let p = seg[minIdx]
+                    out.append(Point(time: p.time, value: p.value, segment: segIdx, isIsolated: false))
+                } else if minIdx < maxIdx {
+                    let p1 = seg[minIdx], p2 = seg[maxIdx]
+                    out.append(Point(time: p1.time, value: p1.value, segment: segIdx, isIsolated: false))
+                    out.append(Point(time: p2.time, value: p2.value, segment: segIdx, isIsolated: false))
+                } else {
+                    let p1 = seg[maxIdx], p2 = seg[minIdx]
+                    out.append(Point(time: p1.time, value: p1.value, segment: segIdx, isIsolated: false))
+                    out.append(Point(time: p2.time, value: p2.value, segment: segIdx, isIsolated: false))
+                }
+            }
+        }
+        return Result(points: out, maxValue: maxVal, showMarkers: false)
+    }
 }
 
 private struct HistoryTrend: View {
     let title: String
     let frames: [MonitorHistoryFrame]
+    let gapThreshold: TimeInterval
     @Binding var selection: Date?
     let color: Color
     var readout: String? = nil
     var zeroFloor: Double = 100
     let value: (MonitorHistoryFrame) -> Double?
-    private struct Point: Identifiable { let time: Date; let value: Double; let segment: Int; var id: Date { time } }
-    private var points: [Point] {
-        var result: [Point] = []; var segment = 0; var previous: Date?
-        for frame in frames {
-            // Minute-sampled retained history deliberately draws points only.
-            if let previous, frame.time.timeIntervalSince(previous) > 15 { segment += 1 }
-            previous = frame.time
-            guard !frame.gap, let number = value(frame), number.isFinite else { segment += 1; continue }
-            result.append(Point(time: frame.time, value: number, segment: segment))
-        }
-        return result
-    }
-    private var maxPointValue: Double {
-        points.map(\.value).max() ?? 0
-    }
+
     var body: some View {
+        let series = HistoryTrendSeries.build(frames: frames, gapThreshold: gapThreshold, value: value)
         MDCard {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -448,19 +590,25 @@ private struct HistoryTrend: View {
                         .font(.system(size: 11, weight: .semibold).monospacedDigit())
                         .foregroundStyle(readout == nil ? MDTheme.tertiary : color)
                 }
-                if points.isEmpty {
+                if series.points.isEmpty {
                     Text(L10n.t("history.metric_unavailable")).font(.caption).foregroundStyle(MDTheme.secondary).frame(height: 90)
                 } else {
                     Chart {
-                        ForEach(points) { point in
-                        LineMark(x: .value("Time", point.time), y: .value(title, point.value), series: .value("Segment", point.segment))
-                            .foregroundStyle(color)
-                        PointMark(x: .value("Time", point.time), y: .value(title, point.value)).symbolSize(8).foregroundStyle(color)
+                        ForEach(series.points) { point in
+                            LineMark(x: .value("Time", point.time), y: .value(title, point.value), series: .value("Segment", point.segment))
+                                .foregroundStyle(color)
+                            if series.showMarkers || point.isIsolated {
+                                PointMark(x: .value("Time", point.time), y: .value(title, point.value))
+                                    .symbolSize(8)
+                                    .foregroundStyle(color)
+                            }
                         }
-                        if let selection { RuleMark(x: .value("Time", selection)).foregroundStyle(.secondary.opacity(0.4)) }
+                        if let selection {
+                            RuleMark(x: .value("Time", selection)).foregroundStyle(.secondary.opacity(0.4))
+                        }
                     }
                     .chartXSelection(value: $selection)
-                    .chartYScale(domain: maxPointValue <= 0 ? 0...zeroFloor : 0...max(maxPointValue * 1.15, 1))
+                    .chartYScale(domain: series.maxValue <= 0 ? 0...zeroFloor : 0...max(series.maxValue * 1.15, 1))
                     .frame(height: 100).accessibilityLabel(title)
                 }
             }
@@ -471,7 +619,7 @@ private struct HistoryTrend: View {
 struct MonitorDiskActivityCard: View {
     @EnvironmentObject private var monitor: MonitorService
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 2)) { timeline in
+        TimelineView(.periodic(from: .now, by: 5)) { timeline in
             MDCard {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(L10n.t("history.disk_activity")).font(.headline)

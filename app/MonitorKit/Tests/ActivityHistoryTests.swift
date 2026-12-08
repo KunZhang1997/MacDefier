@@ -221,4 +221,72 @@ final class ActivityHistoryTests: XCTestCase {
         sampler.start(); defer { sampler.stop() }
         wait(for: [found], timeout: 15)
     }
+
+    // MARK: - Adversarial regressions (SQLite recovery, dedup, monotonic table cache, Intel HostSummary)
+
+    @MainActor func testCorruptSQLiteFileCanBeRecoveredByExplicitClear() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let sqliteFile = dir.appendingPathComponent("monitor-history.sqlite")
+        try Data("not-a-valid-sqlite-header".utf8).write(to: sqliteFile)
+        let suite = "com.macdefier.tests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: dir) }
+
+        let recorder = MonitorHistoryRecorder(directory: dir, defaults: defaults)
+        _ = MonitorService(history: recorder)
+        for _ in 0..<100 where !recorder.ready { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertTrue(recorder.storageFailed)
+
+        recorder.clear()
+        await recorder.finishRecording()
+        XCTAssertFalse(recorder.storageFailed)
+
+        let verifyStorage = MonitorHistoryStorage(url: dir.appendingPathComponent("monitor-history.json"))
+        let reloaded = try await verifyStorage.load()
+        XCTAssertEqual(reloaded.version, 1)
+    }
+
+    func testDuplicateTimestampFramesDeduplicateAndGapFlipPersists() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storage = MonitorHistoryStorage(url: dir.appendingPathComponent("history.json"))
+
+        var archive = MonitorHistoryArchive()
+        archive.recent = [frame(0, cpu: 0.2), frame(0, cpu: 0.6), frame(5, cpu: 0.4)]
+        let saved1 = try await storage.save(archive)
+        XCTAssertEqual(saved1.recent.count, 2)
+        XCTAssertEqual(saved1.recent.first?.cpu ?? 0, 0.6, accuracy: 0.001)
+
+        // Flip timestamp 0 from normal frame to gap frame; delta tracker must rewrite the row.
+        var archive2 = saved1
+        archive2.recent[0] = MonitorHistoryFrame(snapshot: .init(), time: epoch, gap: true)
+        _ = try await storage.save(archive2)
+
+        let freshReader = MonitorHistoryStorage(url: dir.appendingPathComponent("history.json"))
+        let reloaded = try await freshReader.load()
+        XCTAssertEqual(reloaded.recent.count, 2)
+        XCTAssertTrue(reloaded.recent.first?.gap == true)
+    }
+
+    func testProcessTableCacheMonotonicFloorReturnsStrictlyNewerSnapshot() throws {
+        let first = try XCTUnwrap(ProcessTableCache.captureFresh())
+        let second = try XCTUnwrap(ProcessTableCache.recentOrCapture(
+            maxAge: 60.0,
+            newerThanMachTicks: first.machTicks
+        ))
+        XCTAssertGreaterThan(second.machTicks, first.machTicks)
+    }
+
+    func testHostSummaryParsesIntelCPUTypeAndEmptyChipGracefully() throws {
+        let intelJSON = Data(#"{"SPHardwareDataType":[{"machine_name":"MacBook Pro","cpu_type":"Quad-Core Intel Core i7","machine_model":"MacBookPro16,2"}]}"#.utf8)
+        let intel = try XCTUnwrap(MacHardwareIdentity.parseSystemProfilerHardwareJSON(intelJSON))
+        XCTAssertEqual(intel.name, "MacBook Pro")
+        XCTAssertEqual(intel.chip, "Quad-Core Intel Core i7")
+
+        let emptyChipJSON = Data(#"{"SPHardwareDataType":[{"machine_name":"Mac Studio","chip_type":"   ","machine_model":"Mac14,13"}]}"#.utf8)
+        let emptyChip = try XCTUnwrap(MacHardwareIdentity.parseSystemProfilerHardwareJSON(emptyChipJSON))
+        XCTAssertEqual(emptyChip.name, "Mac Studio")
+        XCTAssertNil(emptyChip.chip)
+    }
 }

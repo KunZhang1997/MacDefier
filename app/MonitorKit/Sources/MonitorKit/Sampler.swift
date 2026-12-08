@@ -79,20 +79,34 @@ open class Sampler<T>: Sampling {
         }
         running = true
         generation &+= 1
+        let startGen = generation
+        let startInterval = interval
         let currentRepeater: Repeater
+        let reusedExisting: Bool
         if let repeater {
             currentRepeater = repeater
+            reusedExisting = true
         } else {
-            let created = Repeater(seconds: interval) { [weak self] in
+            let created = Repeater(seconds: startInterval) { [weak self] in
                 self?.requestRead()
             }
             repeater = created
             currentRepeater = created
+            reusedExisting = false
         }
         stateLock.unlock()
 
+        if reusedExisting {
+            currentRepeater.reschedule(seconds: startInterval)
+        }
         requestRead()
-        currentRepeater.start()
+
+        stateLock.lock()
+        let stillActive = running && generation == startGen && repeater === currentRepeater
+        stateLock.unlock()
+        if stillActive {
+            currentRepeater.start()
+        }
     }
 
     public func pause() {
@@ -132,18 +146,10 @@ open class Sampler<T>: Sampling {
             return
         }
         interval = nextInterval
-        let shouldRestart = running
-        let oldRepeater = repeater
-        let replacement = Repeater(seconds: nextInterval) { [weak self] in
-            self?.requestRead()
-        }
-        repeater = replacement
+        let existingRepeater = repeater
         stateLock.unlock()
 
-        oldRepeater?.pause()
-        if shouldRestart {
-            replacement.start()
-        }
+        existingRepeater?.reschedule(seconds: nextInterval)
     }
 
     /// Internal so MonitorKit tests can exercise coalescing without waiting for a real timer tick.

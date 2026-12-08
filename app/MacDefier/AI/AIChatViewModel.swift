@@ -19,11 +19,23 @@ final class AIChatViewModel: ObservableObject {
 
     private var inFlight: Task<Void, Never>?
     private var persistTask: Task<Void, Never>?
+    private var restoreTask: Task<Void, Never>?
+    private var hasRestored = false
+    private var pendingPersistAfterRestore = false
+    private var baseSummaryFromStore: String = ""
+    private var streamingMessageID: UUID?
     /// 代次令牌：stop() 时 +1，模块扫描不可取消，迟到的结果按代次不符丢弃
     private var sendGeneration = 0
 
+    var hasStreamingAssistantBubble: Bool {
+        guard let id = streamingMessageID else { return false }
+        return messages.contains { $0.id == id }
+    }
+
     init() {
-        restoreConversation()
+        restoreTask = Task { [weak self] in
+            await self?.restoreConversationAsync()
+        }
     }
 
     func reloadSettings() {
@@ -74,16 +86,44 @@ final class AIChatViewModel: ObservableObject {
         }
     }
 
-    private func restoreConversation() {
-        guard let snap = AIConversationStore.load() else { return }
-        messages = AIConversationStore.toMessages(snap)
-        rollingSummary = snap.rollingSummary
-        if let i = AIIntensity(rawValue: snap.intensity) {
+    private func restoreConversationAsync() async {
+        defer {
+            hasRestored = true
+            restoreTask = nil
+            if pendingPersistAfterRestore {
+                pendingPersistAfterRestore = false
+                schedulePersist()
+            }
+        }
+        guard let snap = await AIConversationStore.loadAsync(), !Task.isCancelled else { return }
+        let restored = AIConversationStore.toMessages(snap)
+        let earlyMessages = messages
+        if earlyMessages.isEmpty {
+            messages = restored
+        } else if !restored.isEmpty {
+            // Merge restored history ahead of early startup notices/messages without losing either.
+            var merged = restored
+            for m in earlyMessages {
+                if let last = merged.last, last.role == .assistant, m.role == .assistant, last.content == m.content {
+                    continue
+                }
+                merged.append(m)
+            }
+            messages = merged
+            pendingPersistAfterRestore = true
+        }
+        if baseSummaryFromStore.isEmpty && !snap.rollingSummary.isEmpty {
+            baseSummaryFromStore = snap.rollingSummary
+            if rollingSummary.isEmpty {
+                rollingSummary = snap.rollingSummary
+            }
+        }
+        if earlyMessages.isEmpty, let i = AIIntensity(rawValue: snap.intensity) {
             intensity = i
         }
         includeMonitorContext = snap.includeMonitorContext
-        lastCompressed = !snap.rollingSummary.isEmpty
-        if !messages.isEmpty {
+        lastCompressed = !rollingSummary.isEmpty
+        if earlyMessages.isEmpty && !messages.isEmpty {
             let f = DateFormatter()
             f.dateStyle = .short
             f.timeStyle = .short
@@ -93,6 +133,10 @@ final class AIChatViewModel: ObservableObject {
 
     /// Debounced persist so we don't thrash disk every keystroke of related state.
     private func schedulePersist() {
+        guard hasRestored else {
+            pendingPersistAfterRestore = true
+            return
+        }
         persistTask?.cancel()
         persistTask = Task {
             try? await Task.sleep(nanoseconds: 250_000_000)
@@ -107,6 +151,12 @@ final class AIChatViewModel: ObservableObject {
     }
 
     private func persistNow() {
+        persistTask?.cancel()
+        persistTask = nil
+        guard hasRestored else {
+            pendingPersistAfterRestore = true
+            return
+        }
         AIConversationStore.save(
             messages: messages,
             rollingSummary: rollingSummary,
@@ -155,18 +205,154 @@ final class AIChatViewModel: ObservableObject {
             }
         }
 
-        isSending = true
-        sendGeneration += 1
-
         switch intent {
+        case .liveStatus(let query):
+            // Tier-0 <1ms deterministic telemetry & navigation (zero LLM round-trip; works with AI off).
+            let reply = buildTier0LiveReply(query: query, monitor: monitor)
+            messages.append(reply)
+            persistNow()
+            updateStatusIdle()
+            return
         case .diagnostic:
+            isSending = true
+            sendGeneration += 1
             runDiagnosticModule(monitor: monitor)
         case .cleanup:
+            isSending = true
+            sendGeneration += 1
             runCleanupModule()
         case .software:
+            isSending = true
+            sendGeneration += 1
             runSoftwareModule(monitor: monitor, userText: text)
         case .freeChat:
+            isSending = true
+            sendGeneration += 1
             runFreeChat(monitor: monitor)
+        }
+    }
+
+    private func buildTier0LiveReply(query: LiveStatusQuery, monitor: MonitorService) -> AIMessage {
+        let s = monitor.snapshot
+        let en = AppLanguage.current.isEnglish
+        func fmtBytes(_ v: Double) -> String {
+            ByteCountFormatter.string(fromByteCount: Int64(max(0, v)), countStyle: .memory)
+        }
+        func fmtDisk(_ v: Double) -> String {
+            ByteCountFormatter.string(fromByteCount: Int64(max(0, v)), countStyle: .file)
+        }
+
+        switch query {
+        case .openMonitor:
+            AppNavigator.shared.route = .monitor
+            return AIMessage(
+                role: .assistant,
+                content: en ? "Opened System Monitor for live metrics." : "已为你打开系统监控页。",
+                actions: [DefierAction(kind: .openMonitor, title: L10n.t("act.open_monitor"))]
+            )
+        case .openSettings:
+            AppNavigator.shared.route = .settings
+            return AIMessage(
+                role: .assistant,
+                content: en ? "Opened Settings." : "已为你打开设置页。",
+                actions: [DefierAction(kind: .openSettings, title: L10n.t("act.open_settings"))]
+            )
+        case .openAITools:
+            AppNavigator.shared.openAIToolsStorage()
+            return AIMessage(
+                role: .assistant,
+                content: en ? "Opened AI Tools storage view." : "已为你打开 AI 工具管理页。",
+                actions: [DefierAction(kind: .openAITools, title: L10n.t("act.open_ai_tools"))]
+            )
+        case .cpu:
+            let body: String
+            if s.cpuIsFresh(), let c = s.cpu {
+                let pct = String(format: "%.0f%%", c.totalUsage * 100)
+                if s.topCPUIsFresh(), let top = s.topCPU.first, top.usage >= 5 {
+                    let topStr = "\(top.name) (\(String(format: "%.0f%%", top.usage)))"
+                    body = en
+                        ? "CPU is currently at \(pct); busiest process is \(topStr)."
+                        : "当前 CPU 占用约 \(pct)，最忙的进程是 \(topStr)。"
+                } else {
+                    body = en
+                        ? "CPU is currently at \(pct) and looks calm."
+                        : "当前 CPU 占用约 \(pct)，整体比较轻松。"
+                }
+            } else {
+                body = en
+                    ? "CPU reading isn't live yet — open Monitor to sample it in real time."
+                    : "CPU 实时读数还没更新，打开监控页可以立刻看到实时负载。"
+            }
+            return AIMessage(role: .assistant, content: body, actions: [DefierAction(kind: .openMonitor, title: L10n.t("act.open_monitor"))])
+        case .memory:
+            let body: String
+            if s.ramIsFresh(), let r = s.ram {
+                let used = fmtBytes(r.used)
+                let total = fmtBytes(r.total)
+                let pressure = L10n.t("memory.pressure.\(r.pressure.value.rawValue)")
+                body = en
+                    ? "Memory used is \(used) / \(total), pressure is \(pressure)."
+                    : "当前内存已用 \(used) / \(total)，内存压力为「\(pressure)」。"
+            } else {
+                body = en
+                    ? "Memory reading isn't live yet — open Monitor to inspect live pressure."
+                    : "内存实时读数还没更新，打开监控页可以查看实时压力。"
+            }
+            return AIMessage(role: .assistant, content: body, actions: [DefierAction(kind: .openMonitor, title: L10n.t("act.open_monitor"))])
+        case .diskSpace:
+            let body: String
+            if s.systemDiskIsFresh(), let d = s.disks.first(where: HealthThresholds.isSystemVolume) ?? s.disks.physical.first {
+                let free = fmtDisk(d.free)
+                let total = fmtDisk(d.total)
+                let pct = String(format: "%.0f%%", d.usage * 100)
+                body = en
+                    ? "System disk has \(free) free out of \(total) (\(pct) used)."
+                    : "系统盘目前剩余 \(free)（共 \(total)，已用 \(pct)）。"
+            } else {
+                body = en
+                    ? "Disk capacity reading isn't ready yet — check Monitor or Disk Map."
+                    : "磁盘空间读数还在读取中，可以直接去监控或磁盘空间图查看。"
+            }
+            return AIMessage(
+                role: .assistant,
+                content: body,
+                actions: [
+                    DefierAction(kind: .cleanup, title: L10n.t("act.open_cleanup")),
+                    DefierAction(kind: .openMonitor, title: L10n.t("act.open_monitor"))
+                ]
+            )
+        case .publicIP:
+            let body: String
+            if let ip = s.networkOverview.details.publicIP, !ip.isEmpty {
+                let place = s.networkOverview.publicIPPlaceLabel.map { " (\($0))" } ?? ""
+                body = en
+                    ? "Current public exit IP is \(ip)\(place)."
+                    : "当前公网出口 IP 是 \(ip)\(place)。"
+            } else {
+                body = en
+                    ? "Public IP hasn't been fetched yet (or lookup is off in Settings). Open Monitor to check."
+                    : "当前还没拿到公网 IP（或设置里未开启公网查询），可以在监控页查看。"
+            }
+            return AIMessage(role: .assistant, content: body, actions: [DefierAction(kind: .openMonitor, title: L10n.t("act.open_monitor"))])
+        case .topProcesses:
+            let cpuTops = s.topCPUIsFresh() ? s.topCPU.prefix(3).map { "\($0.name) \(String(format: "%.0f%%", $0.usage))" } : []
+            let ramTops = s.topRAMIsFresh() ? s.topRAM.prefix(3).map { "\($0.name) \(fmtBytes($0.usage))" } : []
+            let body: String
+            if !cpuTops.isEmpty || !ramTops.isEmpty {
+                var parts: [String] = []
+                if !cpuTops.isEmpty {
+                    parts.append((en ? "Top CPU: " : "CPU 前三：") + cpuTops.joined(separator: " · "))
+                }
+                if !ramTops.isEmpty {
+                    parts.append((en ? "Top RAM: " : "内存前三：") + ramTops.joined(separator: " · "))
+                }
+                body = parts.joined(separator: "\n")
+            } else {
+                body = en
+                    ? "Process list isn't sampled yet — open Monitor to view live CPU/RAM processes."
+                    : "进程排行尚未采样，打开监控页可以实时查看占用最高的进程。"
+            }
+            return AIMessage(role: .assistant, content: body, actions: [DefierAction(kind: .openMonitor, title: L10n.t("act.open_monitor"))])
         }
     }
 
@@ -480,7 +666,7 @@ final class AIChatViewModel: ObservableObject {
         status = L10n.t("chat.status.failed")
     }
 
-    /// Legacy free-form chat (generic system prompt). Not used for scan/diagnose intents.
+    /// Free-form chat with true SSE streaming and single-pass history compression.
     private func runFreeChat(monitor: MonitorService) {
         status = intensity == .deep
             ? L10n.t("chat.status.think_deep")
@@ -489,7 +675,9 @@ final class AIChatViewModel: ObservableObject {
         let history = messages
         let settingsCopy = settings
         let intensityCopy = intensity
-        let summaryCopy = rollingSummary.isEmpty ? nil : rollingSummary
+        // Use only the persisted pre-history base summary (not previously recomputed `rollingSummary`),
+        // because `history` still holds all in-memory turns — avoids O(N^2) summary duplication.
+        let summaryCopy = baseSummaryFromStore.isEmpty ? nil : baseSummaryFromStore
         let includeCtx = includeMonitorContext
         let monitorSnap = monitor.snapshot
 
@@ -505,6 +693,8 @@ final class AIChatViewModel: ObservableObject {
                     extra = await Self.buildActionContext(snapshot: monitorSnap)
                 }
 
+                // Pack history ONCE and pass `prepacked` directly to AIClient so older turns
+                // are never re-packed and duplicated into rollingSummary on every turn.
                 let packed = AIClient.packHistory(
                     messages: history,
                     keepRecentTurns: settingsCopy.keepRecentTurns,
@@ -517,12 +707,27 @@ final class AIChatViewModel: ObservableObject {
                 }
 
                 try Task.checkCancellation()
-                let reply = try await AIClient.chat(
-                    messages: history,
+
+                let placeholderID = UUID()
+                self.streamingMessageID = placeholderID
+
+                let reply = try await AIClient.chatStream(
+                    messages: packed.recent,
                     settings: settingsCopy,
                     intensity: intensityCopy,
                     systemExtra: extra,
-                    rollingSummary: summaryCopy
+                    rollingSummary: packed.summary,
+                    prepacked: packed,
+                    onPreview: { [weak self] preview in
+                        await MainActor.run {
+                            guard let self, self.sendGeneration == generation, !preview.isEmpty else { return }
+                            if let idx = self.messages.firstIndex(where: { $0.id == placeholderID }) {
+                                self.messages[idx].content = preview
+                            } else {
+                                self.messages.append(AIMessage(id: placeholderID, role: .assistant, content: preview))
+                            }
+                        }
+                    }
                 )
                 try Task.checkCancellation()
                 var safe = reply
@@ -530,8 +735,21 @@ final class AIChatViewModel: ObservableObject {
                     let paths = Set(SoftwareService.shared.apps.map(\.path))
                     safe.actions = DefierActionGuard.sanitizeAll(safe.actions, knownAppPaths: paths)
                 }
-                guard generation == self.sendGeneration else { return } // 已停止，丢弃迟到结果
-                self.messages.append(safe)
+                guard generation == self.sendGeneration else { return }
+                self.streamingMessageID = nil
+                if let idx = self.messages.firstIndex(where: { $0.id == placeholderID }) {
+                    self.messages[idx] = AIMessage(
+                        id: placeholderID,
+                        role: .assistant,
+                        content: safe.content,
+                        thinking: safe.thinking,
+                        date: safe.date,
+                        isSummary: safe.isSummary,
+                        actions: safe.actions
+                    )
+                } else {
+                    self.messages.append(safe)
+                }
                 self.isSending = false
                 self.inFlight = nil
                 self.persistNow()
@@ -549,6 +767,7 @@ final class AIChatViewModel: ObservableObject {
                     return
                 }
                 guard generation == self.sendGeneration else { return }
+                self.streamingMessageID = nil
                 self.messages.append(AIMessage(role: .assistant, content: L10n.t("chat.fail_connect", error.localizedDescription)))
                 self.isSending = false
                 self.inFlight = nil
@@ -560,29 +779,48 @@ final class AIChatViewModel: ObservableObject {
 
     private func finishCancelled(generation: Int) {
         guard generation == sendGeneration else { return }
+        let keptPartial = streamingMessageID.flatMap { id in
+            messages.first(where: { $0.id == id && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+        } != nil
+        streamingMessageID = nil
         isSending = false
         inFlight = nil
-        messages.append(AIMessage(role: .assistant, content: L10n.t("chat.stopped")))
+        if !keptPartial {
+            messages.append(AIMessage(role: .assistant, content: L10n.t("chat.stopped")))
+        }
         persistNow()
         updateStatusIdle()
     }
 
     func stop() {
         guard isSending else { return }
+        let keptPartial = streamingMessageID.flatMap { id in
+            messages.first(where: { $0.id == id && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+        } != nil
+        streamingMessageID = nil
         // 代次 +1：模块扫描不可取消，立即复位发送通道，迟到的结果按代次丢弃
         sendGeneration += 1
         inFlight?.cancel()
         isSending = false
         inFlight = nil
-        messages.append(AIMessage(role: .assistant, content: L10n.t("chat.stopped")))
+        if !keptPartial {
+            messages.append(AIMessage(role: .assistant, content: L10n.t("chat.stopped")))
+        }
         persistNow()
         updateStatusIdle()
     }
 
     func clear() {
+        restoreTask?.cancel()
+        restoreTask = nil
+        hasRestored = true
+        pendingPersistAfterRestore = false
+        persistTask?.cancel()
+        persistTask = nil
         stop()
         messages = []
         rollingSummary = ""
+        baseSummaryFromStore = ""
         lastCompressed = false
         expandedThinkingIDs = []
         restoredHint = nil
@@ -597,16 +835,48 @@ final class AIChatViewModel: ObservableObject {
 
     private static func cachedInstalledApps() async -> [InstalledApp] {
         if let c = appsCache, Date().timeIntervalSince(c.at) < appsCacheTTL { return c.apps }
-        let apps = await Task.detached(priority: .utility) {
+        let worker = Task.detached(priority: .utility) {
             AppInventory.fetchInstalledApps(
                 includeSystemApps: false,
                 computeSize: false,
                 isCancelled: { Task.isCancelled }
             )
-        }.value
+        }
+        let apps = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
         guard !Task.isCancelled else { return [] }
         appsCache = (apps, Date())
         return apps
+    }
+
+    /// Cached LaunchAgent scan (60s TTL) so free chat doesn't spawn `launchctl print` on every turn.
+    private static var servicesCache: (items: [UserLaunchAgentItem], at: Date)?
+    private static let servicesCacheTTL: TimeInterval = 60
+
+    private static func cachedUserServices() async -> [UserLaunchAgentItem] {
+        if !SoftwareService.shared.servicesProbeFailed {
+            let existing = SoftwareService.shared.userServices
+            if !existing.isEmpty {
+                return existing
+            }
+        }
+        if let c = servicesCache, Date().timeIntervalSince(c.at) < servicesCacheTTL {
+            return c.items
+        }
+        let worker = Task.detached(priority: .utility) {
+            UserLaunchAgentService.scan(isCancelled: { Task.isCancelled }).items
+        }
+        let scanned = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+        guard !Task.isCancelled else { return [] }
+        servicesCache = (scanned, Date())
+        return scanned
     }
 
     /// Snapshot for action-oriented chat: monitor + top apps + light junk hint.
@@ -628,9 +898,16 @@ final class AIChatViewModel: ObservableObject {
                 lines.append("- \(p.name) pid=\(p.pid) cpu=\(String(format: "%.0f", p.usage))%")
             }
         }
-        let userServices = await Task.detached(priority: .utility) {
-            UserLaunchAgentService.scan(isCancelled: { Task.isCancelled }).items
-        }.value
+        if snapshot.topGPUIsFresh() {
+            let activeGPU = snapshot.topGPU.filter { $0.usage >= 0.5 }
+            if !activeGPU.isEmpty {
+                lines.append("高 GPU 进程（系统合成进程 WindowServer 不可退出）：")
+                for p in activeGPU.prefix(6) {
+                    lines.append("- \(p.name) pid=\(p.pid) gpu=\(String(format: "%.1f", p.usage))%")
+                }
+            }
+        }
+        let userServices = await cachedUserServices()
         let activeKeepAlive = userServices.filter { $0.runState == .running && $0.isKeepAlive }
         if !activeKeepAlive.isEmpty {
             lines.append("运行中的用户自动复活后台服务（KeepAlive，open_software_services 可暂停而不删配置）：")

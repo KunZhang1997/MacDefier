@@ -29,7 +29,9 @@ final class MonitorAIAssist: ObservableObject {
     private weak var monitor: MonitorService?
     private var cancellables = Set<AnyCancellable>()
     private var dashTask: Task<Void, Never>?
+    private var dashTaskGen: UInt64 = 0
     private var ipTask: Task<Void, Never>?
+    private var ipTaskGen: UInt64 = 0
     private var lastDashFingerprint = ""
     private var lastDashAIAt = Date.distantPast
     private var lastAnnouncedChangeID: UUID?
@@ -56,12 +58,9 @@ final class MonitorAIAssist: ObservableObject {
 
         monitor.$snapshot
             .map { snapshot in
-                let cpu = Int((snapshot.cpu?.totalUsage ?? 0) * 20)
-                let ram = Int((snapshot.ram?.usage ?? 0) * 20)
-                let diskFree = Int((snapshot.disks.first(where: HealthThresholds.isSystemVolume) ?? snapshot.disks.physical.first)?.free ?? 0) / 1_000_000_000
-                let top = snapshot.topCPU.first.map { "\($0.name):\(Int(($0.usage / 5).rounded()) * 5)" } ?? "-"
+                let fp = Self.makeDashFingerprint(snapshot)
                 let ipChange = snapshot.networkOverview.ipHistory.first?.id.uuidString ?? "-"
-                return "\(cpu)|\(ram)|\(diskFree)|\(top)|\(ipChange)"
+                return "\(fp)|\(ipChange)"
             }
             .removeDuplicates()
             .receive(on: RunLoop.main)
@@ -183,16 +182,30 @@ final class MonitorAIAssist: ObservableObject {
         String(format: "%.0f%%", v * 100)
     }
 
-    private func dashFingerprint(_ s: MonitorSnapshot) -> String {
-        let cpu = Int((s.cpu?.totalUsage ?? 0) * 20) // 5% buckets
-        let ram = Int((s.ram?.usage ?? 0) * 20)
-        let free = Int(s.disks.first(where: HealthThresholds.isSystemVolume)?.free ?? 0) / 1_000_000_000
-        let top = s.topCPU.first.map { "\($0.name):\(Int(($0.usage / 5).rounded()) * 5)" } ?? "-"
+    private static func loadBand(_ fraction: Double) -> Int {
+        if fraction >= 0.85 { return 3 }
+        if fraction >= 0.60 { return 2 }
+        if fraction >= 0.30 { return 1 }
+        return 0
+    }
+
+    private static func makeDashFingerprint(_ s: MonitorSnapshot) -> String {
+        // Coarse stability bands prevent normal 3–5% CPU jitter from discarding in-flight AI text.
+        let cpu = loadBand(s.cpu?.totalUsage ?? 0)
+        let ram = loadBand(s.ram?.usage ?? 0)
+        let free = Int(s.disks.first(where: HealthThresholds.isSystemVolume)?.free ?? 0) / 2_000_000_000
+        let top = s.topCPU.first.map { "\($0.name):\(Int(($0.usage / 20).rounded()) * 20)" } ?? "-"
         return "\(cpu)|\(ram)|\(free)|\(top)|\(s.ram?.pressure.value.rawValue ?? "unknown")|\(s.hasFreshDiagnosticMetrics())"
+    }
+
+    private func dashFingerprint(_ s: MonitorSnapshot) -> String {
+        Self.makeDashFingerprint(s)
     }
 
     private func runDashAI(snapshot: MonitorSnapshot) {
         dashTask?.cancel()
+        dashTaskGen &+= 1
+        let gen = dashTaskGen
         isDashLoading = true
         dashError = nil
         let rule = Self.ruleDashLine(snapshot: snapshot)
@@ -202,7 +215,11 @@ final class MonitorAIAssist: ObservableObject {
         let langRule = AppLanguage.current.aiLanguageRule
 
         dashTask = Task { @MainActor in
-            defer { isDashLoading = false }
+            defer {
+                if self.dashTaskGen == gen {
+                    self.isDashLoading = false
+                }
+            }
             do {
                 let reply = try await AIClient.chat(
                     messages: [
@@ -218,9 +235,9 @@ final class MonitorAIAssist: ObservableObject {
                     ],
                     settings: settings,
                     intensity: .light,
-                    systemExtra: """
+                    systemOverride: """
                     \(langRule)
-                    You polish MacDefier monitor status. Output one readable line only.
+                    You polish MacDefier monitor status. Output one readable plain-text line only (no JSON, no markdown, no think tags).
                     High load ≠ failure. No scare. Do not explain the polish.
                     """
                 )
@@ -311,12 +328,18 @@ final class MonitorAIAssist: ObservableObject {
 
     private func runIPAI(from: String, to: String, place: String?, rule: String) {
         ipTask?.cancel()
+        ipTaskGen &+= 1
+        let gen = ipTaskGen
         isIPLoading = true
         let settings = AISettingsStore.load()
         let placeBit = place.map { "place=\($0)" } ?? ""
         let langRule = AppLanguage.current.aiLanguageRule
         ipTask = Task { @MainActor in
-            defer { isIPLoading = false }
+            defer {
+                if self.ipTaskGen == gen {
+                    self.isIPLoading = false
+                }
+            }
             do {
                 let reply = try await AIClient.chat(
                     messages: [
@@ -331,7 +354,7 @@ final class MonitorAIAssist: ObservableObject {
                     ],
                     settings: settings,
                     intensity: .light,
-                    systemExtra: "\(langRule) Monitor network polish. Output one readable line only. No scare."
+                    systemOverride: "\(langRule) Monitor network polish. Output one readable plain-text line only (no JSON, no markdown). No scare."
                 )
                 guard !Task.isCancelled else { return }
                 var text = sanitizeOneLine(reply.content)
@@ -365,7 +388,14 @@ final class MonitorAIAssist: ObservableObject {
         }
         if let g = s.gpus.first {
             let u = g.utilization.map { String(format: "%.0f%%", $0 * 100) } ?? "n/a"
-            lines.append("GPU=\(g.model) util=\(u)")
+            let coresStr = g.cores.map { " cores=\($0)" } ?? ""
+            lines.append("GPU=\(g.model)\(coresStr) util=\(u)")
+        }
+        if s.topGPUIsFresh() {
+            let gpuTops = s.topGPU.filter { $0.usage >= 0.5 }.prefix(5)
+                .map { "\($0.name) \(String(format: "%.1f", $0.usage))%" }
+                .joined(separator: ", ")
+            if !gpuTops.isEmpty { lines.append("TopGPU: \(gpuTops)") }
         }
         let tops = s.topCPU.prefix(5).map { "\($0.name) \(String(format: "%.0f", $0.usage))%" }.joined(separator: ", ")
         if !tops.isEmpty { lines.append("TopCPU: \(tops)") }
@@ -383,6 +413,11 @@ final class MonitorAIAssist: ObservableObject {
             t = t.replacingOccurrences(of: p, with: "")
         }
         t = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t == L10n.t("chat.empty_model")
+            || t.localizedCaseInsensitiveContains("No usable reply")
+            || t.contains("没读到有效正文") {
+            return ""
+        }
         // 取第一非空行，压成一句
         if let first = t.components(separatedBy: .newlines).map({ $0.trimmingCharacters(in: .whitespaces) }).first(where: { !$0.isEmpty }) {
             t = first

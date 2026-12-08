@@ -241,11 +241,36 @@ public enum CliToolInventory {
             roots.insert((c as NSString).standardizingPath)
         }
 
-        // PATH npm root -g (may differ from Homebrew bulk installs)
-        if let out = runCapture(["/bin/zsh", "-lc", "npm root -g 2>/dev/null"], timeout: 8) {
-            let p = out.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !p.isEmpty, fm.fileExists(atPath: p) {
-                roots.insert((p as NSString).standardizingPath)
+        // Check active nvm/fnm/asdf/custom-prefix node_modules without spawning a login shell.
+        if let npmBin = which("npm") {
+            var discoveredFromBin = false
+            // 1. Unresolved sibling: <prefix>/bin/npm -> <prefix>/lib/node_modules
+            let unresolvedPrefix = URL(fileURLWithPath: npmBin).deletingLastPathComponent().deletingLastPathComponent().path
+            let unresolvedSibling = (unresolvedPrefix as NSString).appendingPathComponent("lib/node_modules")
+            if fm.fileExists(atPath: unresolvedSibling) {
+                roots.insert((unresolvedSibling as NSString).standardizingPath)
+                discoveredFromBin = true
+            }
+            // 2. Resolved target walk-up: .../lib/node_modules/npm/bin/npm-cli.js -> .../lib/node_modules
+            let resolvedNpm = URL(fileURLWithPath: npmBin).resolvingSymlinksInPath().path
+            var walk = URL(fileURLWithPath: resolvedNpm).deletingLastPathComponent()
+            for _ in 0..<6 {
+                if walk.lastPathComponent == "node_modules" && fm.fileExists(atPath: walk.path) {
+                    roots.insert((walk.path as NSString).standardizingPath)
+                    discoveredFromBin = true
+                    break
+                }
+                let parent = walk.deletingLastPathComponent()
+                if parent.path == walk.path { break }
+                walk = parent
+            }
+            // 3. Fallback to direct `npm root -g` only when npm binary didn't resolve into any discovered root.
+            if !discoveredFromBin,
+               let out = runCapture([npmBin, "root", "-g"], timeout: 5) {
+                let p = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !p.isEmpty, fm.fileExists(atPath: p) {
+                    roots.insert((p as NSString).standardizingPath)
+                }
             }
         }
         return Array(roots)
@@ -311,7 +336,7 @@ public enum CliToolInventory {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: pkgJSON)),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return [] }
-        if let bin = obj["bin"] as? String {
+        if obj["bin"] is String {
             return [(path as NSString).lastPathComponent]
         }
         if let bin = obj["bin"] as? [String: Any] {
@@ -323,17 +348,33 @@ public enum CliToolInventory {
     // MARK: brew
 
     private static func scanBrew(computeSize: Bool) -> [MutableTool] {
-        guard let brew = which("brew") else { return [] }
+        let fm = FileManager.default
         var tools: [MutableTool] = []
-        if let formulae = runCapture([brew, "list", "--formula"], timeout: 20) {
-            for name in formulae.split(whereSeparator: \.isNewline).map(String.init) where !name.isEmpty {
-                // C0: only CLI-ish formulae (full Cellar walk is too slow / noisy).
+        var seenFormulae = Set<String>()
+
+        // Fast zero-subprocess filesystem scan of standard Homebrew Cellar prefixes.
+        let standardPrefixes = ["/opt/homebrew", "/usr/local"]
+        var scannedPrefixes = Set<String>()
+        for prefix in standardPrefixes {
+            let cellar = prefix + "/Cellar"
+            guard let entries = try? fm.contentsOfDirectory(atPath: cellar) else { continue }
+            scannedPrefixes.insert(prefix)
+            for name in entries where !name.hasPrefix(".") {
+                if !seenFormulae.insert(name).inserted { continue }
                 if isNoisyBrewFormula(name) || !isInterestingBrewFormula(name) { continue }
-                let prefix = runCapture([brew, "--prefix", name], timeout: 5)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                guard !prefix.isEmpty else { continue }
-                let path = URL(fileURLWithPath: prefix).resolvingSymlinksInPath().path
-                let bytes = computeSize ? AppDataMatchers.directorySize(at: path) : 0
+                let optLink = prefix + "/opt/" + name
+                let resolvedPath: String
+                if fm.fileExists(atPath: optLink) {
+                    resolvedPath = URL(fileURLWithPath: optLink).resolvingSymlinksInPath().path
+                } else {
+                    let formulaCellar = cellar + "/" + name
+                    guard let versions = try? fm.contentsOfDirectory(atPath: formulaCellar),
+                          let latest = versions.filter({ !$0.hasPrefix(".") }).sorted(by: {
+                              $0.localizedStandardCompare($1) == .orderedAscending
+                          }).last else { continue }
+                    resolvedPath = formulaCellar + "/" + latest
+                }
+                let bytes = computeSize ? AppDataMatchers.directorySize(at: resolvedPath) : 0
                 let display = friendlyName(for: name)
                 tools.append(
                     MutableTool(
@@ -341,15 +382,53 @@ public enum CliToolInventory {
                         displayName: display,
                         channel: .brew,
                         packageId: name,
-                        programPaths: [path],
+                        programPaths: [resolvedPath],
                         programBytes: bytes,
                         dataDirs: [],
                         agents: [],
                         bins: [name],
                         protected: isProtected(packageId: name, displayName: display),
-                        detail: path
+                        detail: resolvedPath
                     )
                 )
+            }
+        }
+
+        if let brew = which("brew") {
+            let customPrefix = (URL(fileURLWithPath: brew).deletingLastPathComponent().deletingLastPathComponent().path as NSString).standardizingPath
+            if !scannedPrefixes.contains(customPrefix),
+               let formulae = runCapture([brew, "list", "--formula"], timeout: 15) {
+                for name in formulae.split(whereSeparator: \.isNewline).map(String.init) where !name.isEmpty {
+                    if !seenFormulae.insert(name).inserted { continue }
+                    if isNoisyBrewFormula(name) || !isInterestingBrewFormula(name) { continue }
+                    let optLink = customPrefix + "/opt/" + name
+                    let prefixPath: String
+                    if fm.fileExists(atPath: optLink) {
+                        prefixPath = optLink
+                    } else {
+                        prefixPath = runCapture([brew, "--prefix", name], timeout: 5)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    }
+                    guard !prefixPath.isEmpty else { continue }
+                    let path = URL(fileURLWithPath: prefixPath).resolvingSymlinksInPath().path
+                    let bytes = computeSize ? AppDataMatchers.directorySize(at: path) : 0
+                    let display = friendlyName(for: name)
+                    tools.append(
+                        MutableTool(
+                            id: "brew:\(name)",
+                            displayName: display,
+                            channel: .brew,
+                            packageId: name,
+                            programPaths: [path],
+                            programBytes: bytes,
+                            dataDirs: [],
+                            agents: [],
+                            bins: [name],
+                            protected: isProtected(packageId: name, displayName: display),
+                            detail: path
+                        )
+                    )
+                }
             }
         }
         // Casks are usually .app — App inventory already covers; skip bulk cask list for C0.
@@ -581,19 +660,68 @@ public enum CliToolInventory {
     // MARK: uv
 
     private static func scanUvTools(computeSize: Bool) -> [MutableTool] {
-        guard which("uv") != nil else { return [] }
-        let listOut = runCapture(["/bin/zsh", "-lc", "uv tool list 2>/dev/null"], timeout: 15) ?? ""
-        // Format:
-        // kimi-cli v1.41.0
-        // - kimi
-        // - kimi-cli
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+        let env = ProcessInfo.processInfo.environment
+        var candidateDirs: [String] = []
+        if let explicit = env["UV_TOOL_DIR"], !explicit.isEmpty {
+            candidateDirs.append((explicit as NSString).standardizingPath)
+        }
+        if let xdgData = env["XDG_DATA_HOME"], !xdgData.isEmpty {
+            candidateDirs.append(((xdgData as NSString).appendingPathComponent("uv/tools") as NSString).standardizingPath)
+        }
+        candidateDirs.append("\(home)/.local/share/uv/tools")
+
         var tools: [MutableTool] = []
+        var seenDirs = Set<String>()
+        var foundAnyDir = false
+
+        // Fast zero-subprocess inspection of uv tool directories & receipts.
+        for dir in candidateDirs where seenDirs.insert(dir).inserted {
+            guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            foundAnyDir = true
+            for name in entries.sorted() where !name.hasPrefix(".") {
+                let envPath = (dir as NSString).appendingPathComponent(name)
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: envPath, isDirectory: &isDir), isDir.boolValue else { continue }
+                let receiptPath = (envPath as NSString).appendingPathComponent("uv-receipt.toml")
+                guard fm.fileExists(atPath: receiptPath) else { continue }
+                let bins = parseUvReceiptEntrypoints(at: receiptPath)
+                let bytes = computeSize ? AppDataMatchers.directorySize(at: envPath) : 0
+                let display = friendlyName(for: name)
+                tools.append(
+                    MutableTool(
+                        id: "uv:\(name)",
+                        displayName: display,
+                        channel: .uv,
+                        packageId: name,
+                        programPaths: [envPath],
+                        programBytes: bytes,
+                        dataDirs: [],
+                        agents: [],
+                        bins: bins.isEmpty ? [name] : bins,
+                        protected: isProtected(packageId: name, displayName: display),
+                        detail: envPath
+                    )
+                )
+            }
+        }
+        if foundAnyDir && !tools.isEmpty {
+            return tools
+        }
+
+        // Fallback for non-default UV_TOOL_DIR without loading interactive zsh profiles.
+        guard let uv = which("uv") else { return [] }
+        let listOut = runCapture([uv, "tool", "list"], timeout: 10) ?? ""
+        let customBase = runCapture([uv, "tool", "dir"], timeout: 5)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var currentName: String?
         var currentBins: [String] = []
 
         func flush() {
             guard let name = currentName, !name.isEmpty else { return }
-            let envPath = uvToolEnvPath(name: name)
+            let candidate = customBase.isEmpty ? "" : (customBase as NSString).appendingPathComponent(name)
+            let envPath = (!candidate.isEmpty && fm.fileExists(atPath: candidate)) ? candidate : ""
             let bytes = computeSize && !envPath.isEmpty ? AppDataMatchers.directorySize(at: envPath) : 0
             let display = friendlyName(for: name)
             tools.append(
@@ -622,7 +750,6 @@ public enum CliToolInventory {
                 if !bin.isEmpty { currentBins.append(bin) }
             } else if !trimmed.isEmpty {
                 flush()
-                // "kimi-cli v1.41.0"
                 currentName = trimmed.split(separator: " ").first.map(String.init) ?? trimmed
                 currentBins = []
             }
@@ -631,16 +758,35 @@ public enum CliToolInventory {
         return tools
     }
 
-    private static func uvToolEnvPath(name: String) -> String {
-        let home = NSHomeDirectory()
-        let p = "\(home)/.local/share/uv/tools/\(name)"
-        if FileManager.default.fileExists(atPath: p) { return p }
-        if let dir = runCapture(["/bin/zsh", "-lc", "uv tool dir 2>/dev/null"], timeout: 8) {
-            let base = dir.trimmingCharacters(in: .whitespacesAndNewlines)
-            let full = (base as NSString).appendingPathComponent(name)
-            if FileManager.default.fileExists(atPath: full) { return full }
+    private static func parseUvReceiptEntrypoints(at receiptPath: String) -> [String] {
+        guard let text = try? String(contentsOfFile: receiptPath, encoding: .utf8) else { return [] }
+        // Parse `entrypoints = [ { name = "kimi", ... }, ... ]` (single-line or multi-line).
+        var bins: [String] = []
+        var inEntrypoints = false
+        for line in text.split(whereSeparator: \.isNewline) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            var slice: Substring = t[...]
+            if !inEntrypoints {
+                guard t.hasPrefix("entrypoints"), let openIdx = t.firstIndex(of: "[") else { continue }
+                inEntrypoints = true
+                slice = t[t.index(after: openIdx)...]
+            }
+            let closeIdx = slice.firstIndex(of: "]")
+            let segment = closeIdx.map { slice[..<$0] } ?? slice
+            var cursor = segment.startIndex
+            while cursor < segment.endIndex,
+                  let range = segment[cursor...].range(of: "name = \"") {
+                let after = segment[range.upperBound...]
+                guard let endQuote = after.firstIndex(of: "\"") else { break }
+                let name = String(after[..<endQuote])
+                if !name.isEmpty { bins.append(name) }
+                cursor = segment.index(after: endQuote)
+            }
+            if closeIdx != nil {
+                inEntrypoints = false
+            }
         }
-        return ""
+        return bins
     }
 
     // MARK: LaunchAgents + data
@@ -942,11 +1088,25 @@ public enum CliToolInventory {
         return use.map(titleCase).joined(separator: " ")
     }
 
+    /// Fast in-process executable resolution without spawning `/usr/bin/which`.
     private static func which(_ cmd: String) -> String? {
-        let out = runCapture(["/usr/bin/which", cmd], timeout: 3)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let out, !out.isEmpty, FileManager.default.isExecutableFile(atPath: out) else { return nil }
-        return out
+        guard !cmd.isEmpty, !cmd.contains("/") else { return nil }
+        let envPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        let home = NSHomeDirectory()
+        var dirs = envPath.split(separator: ":").map(String.init)
+        for standard in ["/opt/homebrew/bin", "/usr/local/bin", "\(home)/.local/bin", "/usr/bin", "/bin"] {
+            if !dirs.contains(standard) { dirs.append(standard) }
+        }
+        for dir in dirs where !dir.isEmpty {
+            let candidate = (dir as NSString).appendingPathComponent(cmd)
+            var st = stat()
+            if stat(candidate, &st) == 0,
+               (st.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+               access(candidate, X_OK) == 0 {
+                return candidate
+            }
+        }
+        return nil
     }
 
     private static func runCapture(_ args: [String], timeout: TimeInterval) -> String? {

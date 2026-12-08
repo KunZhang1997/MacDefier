@@ -93,12 +93,7 @@ public enum ResidualMatcher {
             }
         }
 
-        // UUID containers via metadata
-        for path in discoverUUIDContainers(bundleID: app.bundleIdentifier) {
-            append(path: path, kind: .containers, note: "沙盒容器（metadata 归属）· 默认保留")
-        }
-
-        // Known external media libraries
+        // Known external media libraries (UUID containers were already discovered under ~/Library/Containers above)
         for (path, kind, note) in knownExternal(app: app) {
             append(path: path, kind: kind, note: note)
         }
@@ -248,44 +243,28 @@ public enum ResidualMatcher {
     }
 
     private static func filterSubpaths(_ items: [ResidualItem]) -> [ResidualItem] {
-        let sorted = items.sorted { $0.path.count < $1.path.count }
-        var kept: [ResidualItem] = []
-        for item in sorted {
-            let p = normalize(item.path)
-            if kept.contains(where: { p.hasPrefix(normalize($0.path) + "/") }) {
+        let withNorm = items.map { (item: $0, norm: normalize($0.path)) }
+            .sorted { $0.norm.count < $1.norm.count }
+        var kept: [(item: ResidualItem, norm: String)] = []
+        kept.reserveCapacity(withNorm.count)
+        for entry in withNorm {
+            if kept.contains(where: { PathGate.hasComponentPrefix(entry.norm, prefix: $0.norm) }) {
                 continue
             }
-            kept.removeAll { normalize($0.path).hasPrefix(p + "/") }
-            kept.append(item)
+            kept.append(entry)
         }
-        return kept.sorted { $0.bytes > $1.bytes }
+        return kept.map(\.item).sorted { $0.bytes > $1.bytes }
     }
 
     private static func normalize(_ path: String) -> String {
-        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        PathGate.normalize(path)
     }
 
     private static func quickSize(_ path: String) -> UInt64 {
-        let url = URL(fileURLWithPath: path)
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: path, isDirectory: &isDir) else { return 0 }
-        if !isDir.boolValue {
-            return UInt64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
-        }
-        var total: UInt64 = 0
-        guard let en = fm.enumerator(
-            at: url,
-            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) else { return 0 }
-        var n = 0
-        for case let f as URL in en {
-            n += 1
-            if n > 20_000 { break }
-            if let v = try? f.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), v.isRegularFile == true {
-                total += UInt64(v.fileSize ?? 0)
-            }
-        }
-        return total
+        DiskUsageScanner.sumAllocatedBytes(
+            root: URL(fileURLWithPath: path),
+            budget: DiskScanBudget(maxEntries: 20_000, maxDepth: 64, maxSeconds: 3),
+            isCancelled: { Task.isCancelled }
+        ).allocatedBytes
     }
 }

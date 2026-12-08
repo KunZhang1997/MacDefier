@@ -27,11 +27,12 @@ final class DiskMapModel: ObservableObject {
     @Published private(set) var scopeKind: DiskScanScopeKind = .wholeDisk
     @Published private(set) var scanScopeURL = URL(fileURLWithPath: "/")
     @Published private(set) var customScopeURL: URL?
-    @Published private(set) var volumeOverview: DiskVolumeSpaceOverview? = DiskUsageScanner.volumeOverview()
-    @Published private(set) var mountedVolumes: [DiskVolumeSpaceOverview] = DiskUsageScanner.mountedLocalVolumes()
-    @Published private(set) var hasFullDiskAccess: Bool = DiskUsageScanner.hasFullDiskAccess()
+    @Published private(set) var volumeOverview: DiskVolumeSpaceOverview? = nil
+    @Published private(set) var mountedVolumes: [DiskVolumeSpaceOverview] = []
+    @Published private(set) var hasFullDiskAccess: Bool = true
 
     private var completedSnapshots: [String: DiskUsageSnapshot] = [:]
+    private var envRefreshTask: Task<Void, Never>?
     private var task: Task<Void, Never>?
     private var expandTask: Task<Void, Never>?
     private var generation = 0
@@ -58,11 +59,23 @@ final class DiskMapModel: ObservableObject {
     }
 
     func refreshEnvironment() {
-        mountedVolumes = DiskUsageScanner.mountedLocalVolumes()
-        volumeOverview = DiskUsageScanner.volumeOverview(for: scanScopeURL)
-        hasFullDiskAccess = DiskUsageScanner.hasFullDiskAccess()
-        if snapshot != nil, currentPath != nil {
-            updatePresentation()
+        let targetURL = scanScopeURL
+        envRefreshTask?.cancel()
+        envRefreshTask = Task { [weak self] in
+            let (vols, overview, fda) = await Task.detached(priority: .utility) {
+                (
+                    DiskUsageScanner.mountedLocalVolumes(),
+                    DiskUsageScanner.volumeOverview(for: targetURL),
+                    DiskUsageScanner.hasFullDiskAccess()
+                )
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.mountedVolumes = vols
+            self.volumeOverview = overview
+            self.hasFullDiskAccess = fda
+            if self.snapshot != nil, self.currentPath != nil {
+                self.updatePresentation()
+            }
         }
     }
 
@@ -197,9 +210,7 @@ final class DiskMapModel: ObservableObject {
         scopeKind = kind
         scanScopeURL = URL(fileURLWithPath: newPath)
         requestedRoot = newPath
-        mountedVolumes = DiskUsageScanner.mountedLocalVolumes()
-        volumeOverview = DiskUsageScanner.volumeOverview(for: scanScopeURL)
-        hasFullDiskAccess = DiskUsageScanner.hasFullDiskAccess()
+        refreshEnvironment()
 
         // Instant zero-flash projection when an existing completed snapshot already covers `newPath`.
         if let cached = reusableSnapshot(covering: newPath) {
@@ -243,9 +254,7 @@ final class DiskMapModel: ObservableObject {
         }
         requestedRoot = rootPath
         scanScopeURL = URL(fileURLWithPath: rootPath)
-        mountedVolumes = DiskUsageScanner.mountedLocalVolumes()
-        volumeOverview = DiskUsageScanner.volumeOverview(for: scanScopeURL)
-        hasFullDiskAccess = DiskUsageScanner.hasFullDiskAccess()
+        refreshEnvironment()
 
         if !forceFullRescan, let cached = reusableSnapshot(covering: rootPath) {
             snapshot = cached
@@ -285,9 +294,10 @@ final class DiskMapModel: ObservableObject {
                     self.scanJourney.start("scan.stage.file_metadata")
                 }
                 let worker = Task.detached(priority: .utility) {
-                    DiskUsageScanner.scanInteractive(
+                    APFSVolumeIndex.shared.scanInteractive(
                         root: scanURL,
                         seedSubtrees: seeds,
+                        forceFullRescan: false,
                         onProgress: { progress in
                             Task { @MainActor in
                                 guard self.generation == token, self.isScanning, self.scanJourney.status == .running else { return }
@@ -321,9 +331,7 @@ final class DiskMapModel: ObservableObject {
                 }
             }
             guard generation == token else { return }
-            mountedVolumes = DiskUsageScanner.mountedLocalVolumes()
-            volumeOverview = DiskUsageScanner.volumeOverview(for: scanScopeURL)
-            hasFullDiskAccess = DiskUsageScanner.hasFullDiskAccess()
+            refreshEnvironment()
             if let result {
                 scannedEntries = max(scannedEntries, result.nodes.count - 1)
                 liveScannedBytes = result.root?.allocatedBytes ?? liveScannedBytes
@@ -367,22 +375,31 @@ final class DiskMapModel: ObservableObject {
                 }
             }
         }
-        if completedSnapshots.count > 8 {
-            let keepKeys = Set(["/", PathGate.standardizeOnly(FileManager.default.homeDirectoryForCurrentUser.path), path])
-            for key in completedSnapshots.keys where !keepKeys.contains(key) && completedSnapshots.count > 6 {
+        // Cap cached snapshots to 2 to bound resident memory (each full-disk tree can hold 100k+ nodes).
+        if completedSnapshots.count > 2 {
+            for key in completedSnapshots.keys where key != path && completedSnapshots.count > 2 {
                 completedSnapshots.removeValue(forKey: key)
             }
         }
     }
 
     func resourcesChanged(_ paths: [String]) {
-        volumeOverview = DiskUsageScanner.volumeOverview(for: scanScopeURL)
-        let roots = [requestedRoot, snapshot?.rootPath].compactMap { $0 }
-        guard let root = requestedRoot ?? snapshot?.rootPath,
-              roots.contains(where: { candidate in paths.contains(where: {
-                  ResourceMutationCoordinator.overlaps(candidate, PathGate.standardizeOnly($0))
-              }) }) else { return }
-        scan(URL(fileURLWithPath: root), forceFullRescan: true)
+        refreshEnvironment()
+        let stdPaths = paths.map { PathGate.standardizeOnly($0) }
+        // Immediately mark mutated directories dirty in APFSVolumeIndex so incremental scans
+        // reflect deletions without waiting for FSEvents delivery or walking unchanged subtrees.
+        APFSVolumeIndex.shared.markDirty(paths: stdPaths)
+        for key in Array(completedSnapshots.keys) {
+            if stdPaths.contains(where: { ResourceMutationCoordinator.overlaps(key, $0) }) {
+                completedSnapshots.removeValue(forKey: key)
+            }
+        }
+        guard AppNavigator.shared.route == .diskMap,
+              let activeDir = currentPath ?? snapshot?.rootPath ?? requestedRoot,
+              stdPaths.contains(where: { ResourceMutationCoordinator.overlaps(activeDir, $0) })
+        else { return }
+        // Refresh the active folder incrementally via APFSVolumeIndex (O(dirty dirs), even on "/").
+        scan(URL(fileURLWithPath: activeDir), forceFullRescan: true)
     }
 
     func stop() {
@@ -520,9 +537,13 @@ struct DiskMapView: View {
     }
 
     private var rootVolumeName: String {
-        model.mountedVolumes.first(where: \.isRootFileSystem)?.volumeName
-            ?? DiskUsageScanner.volumeOverview(for: URL(fileURLWithPath: "/"))?.volumeName
-            ?? "Macintosh HD"
+        if let root = model.mountedVolumes.first(where: \.isRootFileSystem)?.volumeName {
+            return root
+        }
+        if let overview = model.volumeOverview, overview.mountPath == "/" {
+            return overview.volumeName
+        }
+        return "Macintosh HD"
     }
 
     private var wholeDiskHeaderRow: some View {
@@ -1017,9 +1038,11 @@ struct DiskMapView: View {
                 .contextMenu {
                     if node.isDirectory {
                         Button(L10n.t("diskmap.open_folder", node.name)) { model.open(node.path) }
-                    } else if FileManager.default.fileExists(atPath: node.path) {
+                    } else {
                         Button(L10n.t("context.quick_look")) {
-                            quickLookURL = URL(fileURLWithPath: node.path)
+                            if FileManager.default.fileExists(atPath: node.path) {
+                                quickLookURL = URL(fileURLWithPath: node.path)
+                            }
                         }
                     }
                     Button(L10n.t("diskmap.reveal")) { reveal(node) }

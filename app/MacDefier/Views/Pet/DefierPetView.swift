@@ -30,8 +30,9 @@ struct DefierPetView: View {
     @State private var appActive = true
     @State private var hostWindowVisible = true
 
+    private var isUsingCustomPack: Bool { preferCustomPack && packStore.activePack != nil }
     private var animationActive: Bool { animates && appActive && hostWindowVisible }
-    private var lookEnabled: Bool { tracksLook && size >= 48 && !dimmed && animationActive }
+    private var lookEnabled: Bool { tracksLook && !isUsingCustomPack && size >= 48 && !dimmed && animationActive }
 
     /// 不可见跟眼宿主：仅在真正需要跟眼时挂载（关掉时连 NSView 都不挂）
     @ViewBuilder
@@ -70,7 +71,7 @@ struct DefierPetView: View {
         .animation(.easeInOut(duration: 0.22), value: dimmed)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             appActive = true
-            lookCtrl.setActive(true)
+            lookCtrl.setActive(animationActive && !isUsingCustomPack)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             appActive = false
@@ -79,7 +80,7 @@ struct DefierPetView: View {
         .background {
             PetWindowVisibilityObserver { visible in
                 hostWindowVisible = visible
-                lookCtrl.setActive(animationActive)
+                lookCtrl.setActive(animationActive && !isUsingCustomPack)
             }
         }
     }
@@ -109,7 +110,7 @@ struct DefierPetView: View {
         .help("Mr. Defier")
         .onAppear {
             appActive = NSApp.isActive
-            lookCtrl.setActive(animationActive)
+            lookCtrl.setActive(animationActive && !isUsingCustomPack)
             lookCtrl.start(tracksLook: lookEnabled)
         }
         .onDisappear {
@@ -119,8 +120,11 @@ struct DefierPetView: View {
         .onChange(of: mood) { _, _ in
             lookCtrl.restartBounce()
         }
-        .onChange(of: tracksLook) { _, _ in
-            lookCtrl.setTracksLook(lookEnabled)
+        .onChange(of: animationActive) { _, active in
+            lookCtrl.setActive(active && !isUsingCustomPack)
+        }
+        .onChange(of: lookEnabled) { _, enabled in
+            lookCtrl.setTracksLook(enabled)
         }
     }
 
@@ -181,8 +185,22 @@ struct DefierPetView: View {
         lookCtrl.blink || mood == .sleep
     }
 
+    private var timelineInterval: TimeInterval {
+        if dragMotion.isActive || hypot(dragMotion.velocity.width, dragMotion.velocity.height) > 2 {
+            return 1.0 / 30.0
+        }
+        switch mood {
+        case .talk, .scan, .alert:
+            return 1.0 / 24.0
+        case .idle, .happy:
+            return 1.0 / 12.0
+        case .sleep:
+            return 1.0 / 4.0
+        }
+    }
+
     private var petStack: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !animationActive)) { context in
+        TimelineView(.animation(minimumInterval: timelineInterval, paused: !animationActive)) { context in
             let t = context.date.timeIntervalSinceReferenceDate
             let life = lifeMotion(at: t)
             let snap = capeSim.tick(
@@ -730,33 +748,48 @@ private struct PetWindowVisibilityObserver: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(onChange: onChange) }
 
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        DispatchQueue.main.async { context.coordinator.attach(to: view.window) }
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        view.coordinator = context.coordinator
         return view
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {
+    func updateNSView(_ nsView: ObserverView, context: Context) {
         context.coordinator.onChange = onChange
-        DispatchQueue.main.async { context.coordinator.attach(to: nsView.window) }
+        nsView.coordinator = context.coordinator
     }
 
-    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+    static func dismantleNSView(_ nsView: ObserverView, coordinator: Coordinator) {
+        nsView.coordinator = nil
         coordinator.detach()
+    }
+
+    final class ObserverView: NSView {
+        weak var coordinator: Coordinator?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let targetWindow = window
+            let coord = coordinator
+            DispatchQueue.main.async {
+                coord?.attach(to: targetWindow)
+            }
+        }
     }
 
     final class Coordinator {
         var onChange: (Bool) -> Void
         private weak var window: NSWindow?
         private var observers: [NSObjectProtocol] = []
+        private var lastReported: Bool?
 
         init(onChange: @escaping (Bool) -> Void) { self.onChange = onChange }
 
         func attach(to window: NSWindow?) {
-            guard self.window !== window else { report(); return }
+            guard self.window !== window else { return }
             detach()
             self.window = window
-            guard let window else { onChange(false); return }
+            guard let window else { emit(false); return }
             let center = NotificationCenter.default
             // These public notifications cover visibility changes without relying on
             // private/nonexistent didOrderOnScreen/OffScreen constants.
@@ -776,10 +809,18 @@ private struct PetWindowVisibilityObserver: NSViewRepresentable {
             observers.forEach(NotificationCenter.default.removeObserver)
             observers.removeAll()
             window = nil
+            lastReported = nil
         }
 
         private func report() {
-            onChange(window.map { $0.isVisible && !$0.isMiniaturized && $0.occlusionState.contains(.visible) } ?? false)
+            let next = window.map { $0.isVisible && !$0.isMiniaturized && $0.occlusionState.contains(.visible) } ?? false
+            emit(next)
+        }
+
+        private func emit(_ value: Bool) {
+            guard lastReported != value else { return }
+            lastReported = value
+            onChange(value)
         }
     }
 }

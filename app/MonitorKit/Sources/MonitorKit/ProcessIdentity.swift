@@ -13,26 +13,67 @@ public struct MonitoredProcessIdentity: Codable, Hashable, Sendable, Identifiabl
     public var ownerName: String
     public var id: String { "\(pid):\(startSeconds):\(startMicroseconds):\(executable)" }
 
+    public var startDate: Date {
+        Date(timeIntervalSince1970: Double(startSeconds) + Double(startMicroseconds) / 1_000_000.0)
+    }
+
+    public func elapsedSeconds(at now: Date = Date()) -> TimeInterval {
+        guard startSeconds > 0 else { return 0 }
+        return max(0, now.timeIntervalSince(startDate))
+    }
+
+    public init(
+        pid: Int32,
+        startSeconds: UInt64,
+        startMicroseconds: UInt64,
+        executable: String,
+        appPath: String? = nil,
+        bundleID: String? = nil,
+        ownerName: String
+    ) {
+        self.pid = pid
+        self.startSeconds = startSeconds
+        self.startMicroseconds = startMicroseconds
+        self.executable = executable
+        self.appPath = appPath
+        self.bundleID = bundleID
+        self.ownerName = ownerName
+    }
+
     public static func read(pid: Int32) -> Self? {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
-        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
-        let path = URL(fileURLWithPath: String(cString: buffer)).resolvingSymlinksInPath().path
-        // Outermost .app owns embedded helpers; no fuzzy name or parent-process attribution.
-        let parts = URL(fileURLWithPath: path).pathComponents
-        let appPath = parts.firstIndex(where: { $0.hasSuffix(".app") }).map {
-            NSString.path(withComponents: Array(parts.prefix($0 + 1)))
-        }
-        let bundle = appPath.flatMap { Bundle(path: $0) }
-        let name = appPath.map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent }
-            ?? ProcessOwnerRegistry.owner(for: path) ?? URL(fileURLWithPath: path).lastPathComponent
-        return .init(pid: pid, startSeconds: info.pbi_start_tvsec, startMicroseconds: info.pbi_start_tvusec,
-                     executable: path, appPath: appPath, bundleID: bundle?.bundleIdentifier, ownerName: name)
+        var buffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard let rawPath = ProcessMetadataCache.readRawProcessPath(pid: pid, buffer: &buffer) else { return nil }
+        let meta = ProcessMetadataCache.resolveExecutable(rawPath: rawPath)
+        return .init(
+            pid: pid,
+            startSeconds: info.pbi_start_tvsec,
+            startMicroseconds: info.pbi_start_tvusec,
+            executable: meta.resolvedExecutable,
+            appPath: meta.appPath,
+            bundleID: meta.bundleID,
+            ownerName: meta.ownerName
+        )
     }
 
-    public func isCurrent() -> Bool { Self.read(pid: pid)?.id == id }
+    /// Live-verifies PID, start timestamp, and canonical executable path without relying on caches.
+    public func isCurrent() -> Bool {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+              info.pbi_start_tvsec == startSeconds,
+              info.pbi_start_tvusec == startMicroseconds
+        else {
+            return false
+        }
+        var buffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard let rawPath = ProcessMetadataCache.readRawProcessPath(pid: pid, buffer: &buffer) else {
+            return false
+        }
+        return ProcessMetadataCache.canonicalPath(rawPath) == executable
+    }
 }
 
 /// The application supplies already-scanned CLI package roots. MonitorKit has no CleanupKit dependency.
@@ -41,10 +82,11 @@ public enum ProcessOwnerRegistry {
     private static var roots: [String: String] = [:]
     public static func replaceCLIInventory(_ inventory: [String: String]) {
         let resolved = inventory.reduce(into: [String: String]()) { result, item in
-            let path = URL(fileURLWithPath: item.key).resolvingSymlinksInPath().path
+            let path = ProcessMetadataCache.canonicalPath(item.key)
             if path != "/", !path.isEmpty { result[path] = item.value }
         }
         lock.lock(); roots = resolved; lock.unlock()
+        ProcessMetadataCache.bumpOwnerRegistryGeneration()
     }
     static func owner(for path: String) -> String? {
         lock.lock(); defer { lock.unlock() }

@@ -1,4 +1,5 @@
 import Foundation
+import MonitorKit
 import Network
 import XCTest
 @testable import MacDefier
@@ -138,5 +139,102 @@ final class AIRequestTransportTests: XCTestCase {
         XCTAssertEqual((retryRedirect as? HTTPURLResponse)?.statusCode, 307)
         XCTAssertEqual(source.requestCount, 8)
         XCTAssertEqual(destination.requestCount, 0)
+    }
+
+    func testBytesStreamAlsoBlocksHTTPRedirects() async throws {
+        let destination = try LoopbackHTTPServer { _ in
+            Self.httpResponse(200, body: "{\"leaked\":true}")
+        }
+        let destinationPort = try await destination.start()
+        defer { destination.stop() }
+        let target = "http://localhost:\(destinationPort)/stream-leak"
+
+        let source = try LoopbackHTTPServer { _ in
+            Self.httpResponse(307, body: "{\"redirect\":true}", location: target)
+        }
+        let sourcePort = try await source.start()
+        defer { source.stop() }
+
+        let (bytes, response) = try await AIRequestTransport.bytes(for: makeRequest(sourcePort, path: "307"))
+        bytes.task.cancel()
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 307)
+        XCTAssertEqual(response.url?.port, Int(sourcePort))
+        XCTAssertEqual(destination.requestCount, 0)
+    }
+
+    func testReplyParserNeverLeaksThinkTagsOrClobbersCodeFencesAndBrandProse() {
+        // Streaming token 1: bare <think> or partial <th must never leak into chat bubbles.
+        XCTAssertEqual(AIReplyParser.displayText(from: "<think>").answer, "")
+        XCTAssertEqual(AIReplyParser.displayText(from: "<thinking>\n").answer, "")
+        XCTAssertEqual(AIReplyParser.liveStreamPreview(from: "<"), "")
+        XCTAssertEqual(AIReplyParser.liveStreamPreview(from: "<thi"), "")
+        XCTAssertEqual(AIReplyParser.liveStreamPreview(from: "<think>checking cpu"), "")
+        XCTAssertEqual(AIReplyParser.liveStreamPreview(from: "CPU looks calm<thi"), "CPU looks calm")
+        XCTAssertEqual(AIReplyParser.liveStreamPreview(from: "Done ``"), "Done")
+
+        // Normal code block closing fence must stay intact.
+        let codeReply = "Run this:\n```swift\nlet x = 1\n```"
+        XCTAssertTrue(AIReplyParser.displayText(from: codeReply).answer.contains("```swift\nlet x = 1\n```"))
+
+        // Prose mentioning "MacDefier" must not be replaced by short summary.
+        let branded = """
+        MacDefier checked your system and everything looks healthy right now.
+        ```defier-json
+        {"summary":"Short summary","actions":[{"type":"open_monitor","title":"Open Monitor"}]}
+        ```
+        """
+        let parsed = DefierActionParser.parse(from: branded)
+        XCTAssertTrue(parsed.displayText.contains("MacDefier checked your system"))
+        XCTAssertEqual(parsed.payload?.actions.count, 1)
+    }
+
+    func testChatIntentRouterGuardsTroubleshootingAndRoutesEnglishLargeApps() {
+        // Troubleshooting / explanation / negation must NOT be hijacked into Tier-0 raw metrics.
+        XCTAssertNotEqual(ChatIntentRouter.resolve("Why is my CPU usage high?"), .liveStatus(.cpu))
+        XCTAssertNotEqual(ChatIntentRouter.resolve("如何降低内存占用"), .liveStatus(.memory))
+        XCTAssertNotEqual(ChatIntentRouter.resolve("为什么不能打开设置"), .liveStatus(.openSettings))
+        XCTAssertNotEqual(ChatIntentRouter.resolve("What is memory pressure?"), .liveStatus(.memory))
+
+        // Short direct queries still hit Tier-0 fast path.
+        XCTAssertEqual(ChatIntentRouter.resolve("CPU usage"), .liveStatus(.cpu))
+        XCTAssertEqual(ChatIntentRouter.resolve("内存用了多少"), .liveStatus(.memory))
+        XCTAssertEqual(ChatIntentRouter.resolve("打开设置"), .liveStatus(.openSettings))
+
+        // English large-app question routes to software inventory.
+        XCTAssertEqual(ChatIntentRouter.resolve("Which apps take the most space?"), .software)
+    }
+
+    func testHistoryTrendSeriesPreservesMinuteSamplesGapsAndFinalPoint() {
+        let base = Date(timeIntervalSinceReferenceDate: 1_000_000)
+        func makeFrame(_ offsetSec: TimeInterval, cpu: Double, gap: Bool = false) -> MonitorHistoryFrame {
+            var snap = MonitorSnapshot()
+            let t = base.addingTimeInterval(offsetSec)
+            var cpuLoad = CPULoad(sampledAt: t)
+            cpuLoad.systemLoad = cpu * 0.3
+            cpuLoad.userLoad = cpu * 0.7
+            cpuLoad.idleLoad = 1 - cpu
+            cpuLoad.totalUsage = cpu
+            snap.cpu = cpuLoad
+            return MonitorHistoryFrame(snapshot: snap, time: t, gap: gap)
+        }
+
+        // 120 minute-sampled frames (60s apart) must stay in 1 contiguous segment with gapThreshold = 120s.
+        let twoHours = (0..<120).map { makeFrame(Double($0) * 60.0, cpu: 0.25) }
+        let twoHourSeries = HistoryTrendSeries.build(frames: twoHours, gapThreshold: 120) { $0.cpu.map { $0 * 100 } }
+        XCTAssertEqual(twoHourSeries.points.count, 120)
+        XCTAssertEqual(Set(twoHourSeries.points.map(\.segment)).count, 1)
+        XCTAssertFalse(twoHourSeries.points.contains(where: \.isIsolated))
+
+        // 400 minute-sampled frames split by a 10-minute gap + 1 isolated point:
+        // decimation must preserve distinct segments, retain the final point, and flag isolated singletons.
+        var dense: [MonitorHistoryFrame] = []
+        for i in 0..<200 { dense.append(makeFrame(Double(i) * 60.0, cpu: i == 199 ? 0.92 : 0.20)) }
+        dense.append(makeFrame(200.0 * 60.0 + 600.0, cpu: 0.77)) // isolated single point after 10-min gap
+        for i in 0..<199 { dense.append(makeFrame(215.0 * 60.0 + Double(i) * 60.0, cpu: i == 198 ? 0.88 : 0.30)) }
+
+        let decimated = HistoryTrendSeries.build(frames: dense, gapThreshold: 120) { $0.cpu.map { $0 * 100 } }
+        XCTAssertEqual(Set(decimated.points.map(\.segment)).count, 3)
+        XCTAssertTrue(decimated.points.contains { $0.isIsolated && abs($0.value - 77.0) < 0.01 })
+        XCTAssertEqual(decimated.points.last?.time, dense.last?.time)
     }
 }

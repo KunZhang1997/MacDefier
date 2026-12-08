@@ -15,8 +15,8 @@ enum MDTheme {
     static let surface = Color.adaptive(light: 0xFFFFFF, dark: 0x2C2C2E)
     static let surfaceInset = Color.adaptive(light: 0xF0F2F6, dark: 0x363639)
     static let surfaceSelected = Color.adaptive(
-        light: 0x007AFF, dark: 0x0A84FF,
-        lightAlpha: 0.12, darkAlpha: 0.26
+        light: 0x0066CC, dark: 0x3A9BFF,
+        lightAlpha: 0.08, darkAlpha: 0.18
     )
 
     // Labels
@@ -26,11 +26,11 @@ enum MDTheme {
     )
     static let secondary = Color.adaptive(
         light: 0x3C3C43, dark: 0xFFFFFF,
-        lightAlpha: 0.60, darkAlpha: 0.72
+        lightAlpha: 0.72, darkAlpha: 0.72
     )
     static let tertiary = Color.adaptive(
         light: 0x3C3C43, dark: 0xFFFFFF,
-        lightAlpha: 0.74, darkAlpha: 0.64
+        lightAlpha: 0.58, darkAlpha: 0.54
     )
 
     // Borders / accents
@@ -60,15 +60,18 @@ enum MDTheme {
         light: 0x000000, dark: 0xFFFFFF,
         lightAlpha: 0.032, darkAlpha: 0.055
     )
-    static let accent = Color.adaptive(light: 0x007AFF, dark: 0x0A84FF)
-    static let success = Color.adaptive(light: 0x34C759, dark: 0x30D158)
-    static let warning = Color.adaptive(light: 0xFF9500, dark: 0xFF9F0A)
-    static let danger = Color.adaptive(light: 0xFF3B30, dark: 0xFF453A)
-    static let chart1 = Color.adaptive(light: 0x007AFF, dark: 0x0A84FF)
-    static let chart2 = Color.adaptive(light: 0x34C759, dark: 0x30D158)
-    static let chart3 = Color.adaptive(light: 0xFF9500, dark: 0xFF9F0A)
-    static let chart4 = Color.adaptive(light: 0xAF52DE, dark: 0xBF5AF2)
-    static let chart5 = Color.adaptive(light: 0x5AC8FA, dark: 0x64D2FF)
+    static let accent = Color.adaptive(light: 0x0066CC, dark: 0x3A9BFF)
+    static let success = Color.adaptive(light: 0x2DA44E, dark: 0x38C96B)
+    static let warning = Color.adaptive(light: 0xB86200, dark: 0xF0A23A)
+    static let danger = Color.adaptive(light: 0xC9342B, dark: 0xFF5A52)
+    /// Calm living jade-teal for fair/steady gauges (avoids dead black and glaring blue/orange).
+    static let meterCalm = Color.adaptive(light: 0x2E9487, dark: 0x4EC4B5)
+    static let meterSubtle = Color.adaptive(light: 0xAEAEB2, dark: 0x636366)
+    static let chart1 = Color.adaptive(light: 0x2C6BED, dark: 0x5A9BFF)
+    static let chart2 = Color.adaptive(light: 0x2A8F55, dark: 0x45C97B)
+    static let chart3 = Color.adaptive(light: 0xC67618, dark: 0xE6A14A)
+    static let chart4 = Color.adaptive(light: 0x8A56C9, dark: 0xB68BF0)
+    static let chart5 = Color.adaptive(light: 0x2A8FA8, dark: 0x5CC6DF)
     static let chart6 = Color.adaptive(light: 0x8E8E93, dark: 0x98989D)
 
     static let radiusCard: CGFloat = 12
@@ -420,21 +423,30 @@ struct MDAppIcon: View {
     let path: String
     var fallbackSymbol: String = "app"
     @State private var image: NSImage?
+    @State private var loadedPath: String?
 
     var body: some View {
-        let resolved = image ?? MDAppIconCache.shared.object(forKey: path as NSString)
+        let resolved = (loadedPath == path ? image : nil) ?? MDAppIconCache.shared.object(forKey: path as NSString)
         MDEntityLeading(kind: resolved.map { .appIcon($0) } ?? .symbol(fallbackSymbol))
             .task(id: path) {
                 if let cached = MDAppIconCache.shared.object(forKey: path as NSString) {
+                    loadedPath = path
                     if image !== cached { image = cached }
                     return
                 }
+                if loadedPath != path {
+                    image = nil
+                    loadedPath = path
+                }
+                let targetPath = path
                 let loaded = await Task.detached(priority: .utility) { () -> NSImage? in
-                    guard FileManager.default.fileExists(atPath: path) else { return nil }
-                    return NSWorkspace.shared.icon(forFile: path)
+                    guard !Task.isCancelled, FileManager.default.fileExists(atPath: targetPath) else { return nil }
+                    return NSWorkspace.shared.icon(forFile: targetPath)
                 }.value
+                guard !Task.isCancelled, path == targetPath else { return }
                 if let loaded {
-                    MDAppIconCache.shared.setObject(loaded, forKey: path as NSString)
+                    MDAppIconCache.shared.setObject(loaded, forKey: targetPath as NSString)
+                    loadedPath = targetPath
                     image = loaded
                 }
             }
@@ -486,6 +498,54 @@ struct MDTag: View {
             .padding(.vertical, 2)
             .background(MDTheme.surfaceInset, in: Capsule())
             .lineLimit(1)
+    }
+}
+
+/// Compact icon-only overflow menu (no blue link tint, no leaked label text, no disclosure chevron).
+struct MDOverflowMenu<MenuContent: View>: View {
+    let label: String
+    var systemImage: String = "ellipsis"
+    var controlSize: CGFloat = 24
+    var iconSize: CGFloat = 12.5
+    @ViewBuilder var content: () -> MenuContent
+    @State private var hovered = false
+
+    var body: some View {
+        Menu {
+            content()
+        } label: {
+            Image(systemName: systemImage)
+                .font(.system(size: iconSize, weight: .semibold))
+                .foregroundStyle(hovered ? MDTheme.label : MDTheme.secondary)
+                .frame(width: controlSize, height: controlSize)
+                .background(
+                    hovered ? MDTheme.rowHover : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .tint(nil)
+        .fixedSize()
+        .onHover { hovered = $0 }
+        .help(label)
+        .accessibilityLabel(label)
+    }
+}
+
+/// Restrained severity / state indicator dot (DESIGN.md §8 F-row).
+struct MDStatusDot: View {
+    let color: Color
+    var size: CGFloat = 7
+    var accessibilityLabelText: String? = nil
+
+    var body: some View {
+        Circle()
+            .fill(color)
+            .frame(width: size, height: size)
+            .accessibilityLabel(accessibilityLabelText ?? "")
+            .accessibilityHidden(accessibilityLabelText == nil)
     }
 }
 
@@ -571,11 +631,11 @@ struct MDProcessRow: View {
             }
             Text(value)
                 .font(.system(size: 12.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(MDTheme.secondary)
+                .foregroundStyle(MDTheme.label)
                 .lineLimit(1)
-                .frame(minWidth: 56, alignment: .trailing)
+                .frame(minWidth: 64, alignment: .trailing)
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 5)
     }
 }
 
@@ -615,12 +675,21 @@ struct MDRowSeparator: View {
 /// 白底 inset 分组容器（System Settings / Stats 感）
 struct MDGroupedList<Content: View>: View {
     var cornerRadius: CGFloat = MDTheme.radiusCard
+    var lazy: Bool = false
     @ViewBuilder var content: () -> Content
     @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        VStack(spacing: 0) {
-            content()
+        Group {
+            if lazy {
+                LazyVStack(spacing: 0) {
+                    content()
+                }
+            } else {
+                VStack(spacing: 0) {
+                    content()
+                }
+            }
         }
         .background(
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -719,17 +788,77 @@ enum LocalIdentity {
         return String(c).uppercased()
     }
 
+    /// Observable async loader for the local macOS user avatar so cold launch never
+    /// blocks @MainActor on DirectoryServices (`CBIdentity`) or keeps a giant bitmap in memory.
+    @MainActor
+    final class AvatarStore: ObservableObject {
+        static let shared = AvatarStore()
+        @Published private(set) var image: NSImage?
+        private var started = false
+
+        func loadIfNeeded() {
+            guard !started else { return }
+            started = true
+            Task.detached(priority: .utility) {
+                let resolved = LocalIdentity.resolveDownsampledAccountImage(maxDimension: 64)
+                LocalIdentity.setCachedAccountImage(resolved)
+                await MainActor.run {
+                    self.image = resolved
+                }
+            }
+        }
+    }
+
+    private static let cacheLock = NSLock()
+    /// 进程内缓存（头像不会在会话中变）
+    private static var _accountImageCache: NSImage??
+
+    private static func setCachedAccountImage(_ image: NSImage?) {
+        cacheLock.lock()
+        _accountImageCache = .some(image)
+        cacheLock.unlock()
+    }
+
     /// 本机登录用户真实头像（系统设置同款来源）。
     /// **禁止** `NSImage.userName`——那是通用剪影，不是用户照片。
     static var accountImage: NSImage? {
-        if let cached = _accountImageCache { return cached }
-        let img = resolveAccountImage()
-        _accountImageCache = img
-        return img
+        cacheLock.lock()
+        let hit = _accountImageCache
+        cacheLock.unlock()
+        if let hit { return hit }
+        Task { @MainActor in AvatarStore.shared.loadIfNeeded() }
+        return nil
     }
 
-    /// 进程内缓存（头像不会在会话中变）
-    private static var _accountImageCache: NSImage??
+    private static func resolveDownsampledAccountImage(maxDimension: CGFloat) -> NSImage? {
+        guard let raw = resolveAccountImage() else { return nil }
+        var rect = NSRect(origin: .zero, size: raw.size)
+        guard let cg = raw.cgImage(forProposedRect: &rect, context: nil, hints: nil) else {
+            return raw
+        }
+        let dim = max(1, Int(maxDimension.rounded()))
+        guard let ctx = CGContext(
+            data: nil,
+            width: dim,
+            height: dim,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return raw
+        }
+        ctx.interpolationQuality = .high
+        let srcW = CGFloat(cg.width)
+        let srcH = CGFloat(cg.height)
+        let scale = max(CGFloat(dim) / max(1, srcW), CGFloat(dim) / max(1, srcH))
+        let drawW = srcW * scale
+        let drawH = srcH * scale
+        let drawRect = CGRect(x: (CGFloat(dim) - drawW) / 2, y: (CGFloat(dim) - drawH) / 2, width: drawW, height: drawH)
+        ctx.draw(cg, in: drawRect)
+        guard let scaled = ctx.makeImage() else { return raw }
+        return NSImage(cgImage: scaled, size: NSSize(width: maxDimension, height: maxDimension))
+    }
 
     private static func resolveAccountImage() -> NSImage? {
         let names = [NSUserName(), NSFullUserName()]

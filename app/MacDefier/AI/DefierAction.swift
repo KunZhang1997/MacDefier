@@ -18,9 +18,17 @@ public struct DefierAction: Identifiable, Equatable, Sendable, Codable {
         case openDiagnostic
         case quitProcess
         case quitAutomatedBrowser
+        case terminateRunawayRenderers
+        case resetGPUProcess
+        case terminateBackgroundProcess
         case shutdownSimulators
         case openSettings
         case none
+
+        public init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Kind(rawValue: raw) ?? .none
+        }
     }
 
     public var id: String
@@ -31,10 +39,11 @@ public struct DefierAction: Identifiable, Equatable, Sendable, Codable {
     public var appName: String?
     public var bundleID: String?
     public var appPath: String?
-    /// For quit process / automated browser
+    /// For quit process / automated browser / runaway renderer subprocesses
     public var processPID: Int?
     public var processName: String?
     public var processIdentity: MonitoredProcessIdentity?
+    public var processIdentities: [MonitoredProcessIdentity]?
     /// Optional size hint from model or rules (display only)
     public var metric: String?
 
@@ -49,6 +58,7 @@ public struct DefierAction: Identifiable, Equatable, Sendable, Codable {
         processPID: Int? = nil,
         processName: String? = nil,
         processIdentity: MonitoredProcessIdentity? = nil,
+        processIdentities: [MonitoredProcessIdentity]? = nil,
         metric: String? = nil
     ) {
         self.id = id
@@ -61,6 +71,7 @@ public struct DefierAction: Identifiable, Equatable, Sendable, Codable {
         self.processPID = processPID
         self.processName = processName
         self.processIdentity = processIdentity
+        self.processIdentities = processIdentities
         self.metric = metric
     }
 
@@ -76,6 +87,9 @@ public struct DefierAction: Identifiable, Equatable, Sendable, Codable {
         case .openDiagnostic: return L10n.t("act.diagnostic")
         case .quitProcess: return L10n.t("act.quit")
         case .quitAutomatedBrowser: return L10n.t("diag.act.quit_auto_browser")
+        case .terminateRunawayRenderers: return L10n.t("diag.act.quit_runaway_renderers")
+        case .resetGPUProcess: return L10n.t("diag.act.reset_gpu_process")
+        case .terminateBackgroundProcess: return L10n.t("diag.act.terminate_bg_process")
         case .shutdownSimulators: return L10n.t("diag.act.shutdown_sim")
         case .openSettings: return L10n.t("act.settings")
         case .none: return title
@@ -161,6 +175,51 @@ enum DefierActionGuard {
                 return a
             }
             a.processIdentity = resolved
+        case .terminateRunawayRenderers:
+            let verified = validatedRunawayRendererIdentities(
+                identities: a.processIdentities,
+                fallbackIdentity: a.processIdentity
+            )
+            guard !verified.isEmpty else {
+                a.kind = .openMonitor
+                a.title = a.title.isEmpty ? L10n.t("act.open_monitor") : a.title
+                a.detail = L10n.t("diag.quit.blocked")
+                a.processPID = nil
+                a.processIdentity = nil
+                a.processIdentities = nil
+                return a
+            }
+            a.processIdentities = verified
+            a.processIdentity = verified.first
+            a.processPID = verified.first.map { Int($0.pid) }
+        case .resetGPUProcess:
+            guard let expected = a.processIdentity,
+                  let verified = RunawaySubprocessExit.validatedGPUHelperIdentity(pid: expected.pid, expected: expected)
+            else {
+                a.kind = .openMonitor
+                a.title = a.title.isEmpty ? L10n.t("act.open_monitor") : a.title
+                a.detail = L10n.t("diag.quit.blocked")
+                a.processPID = nil
+                a.processIdentity = nil
+                a.processIdentities = nil
+                return a
+            }
+            a.processIdentity = verified
+            a.processPID = Int(verified.pid)
+        case .terminateBackgroundProcess:
+            guard let expected = a.processIdentity,
+                  let verified = RunawaySubprocessExit.validatedBackgroundProcessIdentity(pid: expected.pid, expected: expected)
+            else {
+                a.kind = .openMonitor
+                a.title = a.title.isEmpty ? L10n.t("act.open_monitor") : a.title
+                a.detail = L10n.t("diag.quit.blocked")
+                a.processPID = nil
+                a.processIdentity = nil
+                a.processIdentities = nil
+                return a
+            }
+            a.processIdentity = verified
+            a.processPID = Int(verified.pid)
         case .shutdownSimulators:
             guard SimulatorControl.isSimulatorEnvironmentInstalled else {
                 a.kind = .openMonitor
@@ -230,6 +289,29 @@ enum DefierActionGuard {
         return identity
     }
 
+    /// Requires explicit captured `MonitoredProcessIdentity` (never accepts bare integer PIDs from untrusted sources).
+    static func validatedRunawayRendererIdentities(
+        identities: [MonitoredProcessIdentity]?,
+        fallbackIdentity: MonitoredProcessIdentity? = nil
+    ) -> [MonitoredProcessIdentity] {
+        var out: [MonitoredProcessIdentity] = []
+        var seen = Set<String>()
+        if let identities, !identities.isEmpty {
+            for candidate in identities {
+                if let verified = RunawaySubprocessExit.validatedRendererIdentity(pid: candidate.pid, expected: candidate),
+                   seen.insert(verified.id).inserted {
+                    out.append(verified)
+                }
+            }
+            return out
+        }
+        if let fallbackIdentity,
+           let verified = RunawaySubprocessExit.validatedRendererIdentity(pid: fallbackIdentity.pid, expected: fallbackIdentity) {
+            return [verified]
+        }
+        return []
+    }
+
     static func isSafeAutomatedBrowser(pid: Int, expected: MonitoredProcessIdentity? = nil) -> Bool {
         validatedAutomatedBrowserIdentity(pid: pid, expected: expected) != nil
     }
@@ -240,37 +322,40 @@ enum DefierActionGuard {
 }
 
 enum DefierActionParser {
+    private static let closedFenceRegex = try? NSRegularExpression(pattern: #"(?is)```[\s\S]*?```"#)
+    private static let unclosedFenceRegex = try? NSRegularExpression(pattern: #"(?is)```[\s\S]*$"#)
+    private static let lineJunkRegexes: [NSRegularExpression] = [
+        #"(?m)^\s*`{1,3}\s*(?:defier-json|json)?\s*`{0,3}\s*$"#,
+        #"(?im)^\s*defier-json\s*$"#,
+        #"(?i)`+defier-json`+"#,
+        #"(?i)defier-json"#
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+    private static let closedJSONFenceRegex = try? NSRegularExpression(pattern: #"(?is)```(?:defier-json|json)?\s*(\{[\s\S]*?\})\s*```"#)
+    private static let unclosedJSONFenceRegex = try? NSRegularExpression(pattern: #"(?is)```(?:defier-json|json)?\s*(\{[\s\S]*)"#)
+
     /// 给人看的正文：去掉 fence / 裸 JSON 块 / 过重 markdown，避免气泡只剩残片。
     static func userVisibleProse(_ raw: String) -> String {
         var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return "" }
 
         // 1) Complete fenced blocks ```…```
-        if let re = try? NSRegularExpression(pattern: #"(?is)```[\s\S]*?```"#) {
+        if let re = closedFenceRegex {
             let range = NSRange(t.startIndex..<t.endIndex, in: t)
             t = re.stringByReplacingMatches(in: t, options: [], range: range, withTemplate: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
         // 2) Unclosed fence from first ``` / ''' to end (model often stops mid-json)
-        if let re = try? NSRegularExpression(pattern: #"(?is)```[\s\S]*$"#) {
+        if let re = unclosedFenceRegex {
             let range = NSRange(t.startIndex..<t.endIndex, in: t)
             t = re.stringByReplacingMatches(in: t, options: [], range: range, withTemplate: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
         // 3) Lone fence / language tag lines: ```defier-json / `defier-json` / defier-json
-        let lineJunk = [
-            #"(?m)^\s*`{1,3}\s*(?:defier-json|json)?\s*`{0,3}\s*$"#,
-            #"(?im)^\s*defier-json\s*$"#,
-            #"(?i)`+defier-json`+"#,
-            #"(?i)defier-json"#
-        ]
-        for pat in lineJunk {
-            if let re = try? NSRegularExpression(pattern: pat) {
-                let range = NSRange(t.startIndex..<t.endIndex, in: t)
-                t = re.stringByReplacingMatches(in: t, options: [], range: range, withTemplate: "")
-            }
+        for re in lineJunkRegexes {
+            let range = NSRange(t.startIndex..<t.endIndex, in: t)
+            t = re.stringByReplacingMatches(in: t, options: [], range: range, withTemplate: "")
         }
         t = t.replacingOccurrences(of: "```", with: "")
         t = t.replacingOccurrences(of: "``", with: "")
@@ -301,13 +386,11 @@ enum DefierActionParser {
     /// Extract ```defier-json … ``` or bare JSON object with "actions".
     static func parse(from raw: String) -> (displayText: String, payload: DefierActionPayload?) {
         let strippedThink = AIReplyParser.displayText(from: raw)
-        var text = strippedThink.answer
+        let text = strippedThink.answer
         var payload: DefierActionPayload?
 
         // Fenced block (complete)
-        if let re = try? NSRegularExpression(
-            pattern: #"(?is)```(?:defier-json|json)?\s*(\{[\s\S]*?\})\s*```"#
-        ) {
+        if let re = closedJSONFenceRegex {
             let range = NSRange(text.startIndex..<text.endIndex, in: text)
             if let match = re.firstMatch(in: text, options: [], range: range),
                match.numberOfRanges > 1,
@@ -320,8 +403,7 @@ enum DefierActionParser {
         }
 
         // Unclosed fence: ```defier-json { ... }  (maybe no closing ```)
-        if payload == nil,
-           let re = try? NSRegularExpression(pattern: #"(?is)```(?:defier-json|json)?\s*(\{[\s\S]*)"#) {
+        if payload == nil, let re = unclosedJSONFenceRegex {
             let range = NSRange(text.startIndex..<text.endIndex, in: text)
             if let match = re.firstMatch(in: text, options: [], range: range),
                match.numberOfRanges > 1,
@@ -364,9 +446,9 @@ enum DefierActionParser {
         if display.isEmpty, let s = payload?.summary, !s.isEmpty {
             display = s
         }
-        // Prefer short summary when prose is just noise / repeats cards
+        // Prefer short summary only when prose is missing or leaked raw defier-json markers
         if let s = payload?.summary.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-            if display.isEmpty || display.count > 420 || display.localizedCaseInsensitiveContains("defier") {
+            if display.isEmpty || display.localizedCaseInsensitiveContains("defier-json") {
                 display = s
             }
         }
@@ -416,6 +498,12 @@ enum DefierActionParser {
             case "open_diagnostic", "diagnostic", "home": kind = .openDiagnostic
             case "quit_process", "quit", "kill": kind = .quitProcess
             case "quit_automated_browser", "quitautomatedbrowser": kind = .quitAutomatedBrowser
+            // Never allow untrusted LLM JSON to synthesize direct subprocess terminations by bare PID;
+            // redirect any such model suggestion safely to the live monitor view instead.
+            case "terminate_runaway_renderers", "quit_runaway_renderers", "kill_runaway_renderers",
+                 "reset_gpu_process", "resetgpuprocess", "kill_gpu_process",
+                 "terminate_background_process", "kill_background_process", "stop_background_process":
+                kind = .openMonitor
             case "shutdown_simulators", "shutdownsimulators", "stop_simulator": kind = .shutdownSimulators
             case "open_settings", "settings": kind = .openSettings
             default: kind = .none
@@ -439,6 +527,9 @@ enum DefierActionParser {
                 case .openDiagnostic: return L10n.t("act.open_diagnostic")
                 case .quitProcess: return L10n.t("act.quit_process")
                 case .quitAutomatedBrowser: return L10n.t("diag.act.quit_auto_browser")
+                case .terminateRunawayRenderers: return L10n.t("diag.act.quit_runaway_renderers")
+                case .resetGPUProcess: return L10n.t("diag.act.reset_gpu_process")
+                case .terminateBackgroundProcess: return L10n.t("diag.act.terminate_bg_process")
                 case .shutdownSimulators: return L10n.t("diag.act.shutdown_sim")
                 case .openSettings: return L10n.t("act.open_settings")
                 case .none: return L10n.t("act.go_look")

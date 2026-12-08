@@ -6,6 +6,7 @@ import Foundation
 import Darwin
 
 public final class CPULoadSampler: Sampler<CPULoad> {
+    private static let hostPort: mach_port_t = mach_host_self()
     private var cpuInfo: processor_info_array_t!
     private var prevCpuInfo: processor_info_array_t?
     private var numCpuInfo: mach_msg_type_number_t = 0
@@ -45,9 +46,16 @@ public final class CPULoadSampler: Sampler<CPULoad> {
         publish(nil)
     }
 
+    deinit {
+        if let previous = prevCpuInfo {
+            vm_deallocate(mach_task_self_, vm_address_t(bitPattern: previous),
+                          vm_size_t(MemoryLayout<integer_t>.stride * Int(numPrevCpuInfo)))
+        }
+    }
+
     public override func read() {
         let result: kern_return_t = host_processor_info(
-            mach_host_self(),
+            Self.hostPort,
             PROCESSOR_CPU_LOAD_INFO,
             &numCPUsU,
             &cpuInfo,
@@ -58,10 +66,12 @@ public final class CPULoadSampler: Sampler<CPULoad> {
             lock.lock()
             usagePerCore = []
 
-            for i in 0 ..< Int32(numCPUs) {
+            let availableCores = min(Int(numCPUs), Int(numCpuInfo) / Int(CPU_STATE_MAX))
+            let canDiffPrev = prevCpuInfo != nil && numPrevCpuInfo == numCpuInfo
+            for i in 0 ..< Int32(availableCores) {
                 let inUse: Int32
                 let total: Int32
-                if let prevCpuInfo {
+                if canDiffPrev, let prevCpuInfo {
                     // 内核 tick 为 32 位，须 wrapping 减法（与下方 host_cpu_load_info 的 &- 一致）
                     let u = cpuInfo[Int(CPU_STATE_MAX * i + CPU_STATE_USER)]
                         &- prevCpuInfo[Int(CPU_STATE_MAX * i + CPU_STATE_USER)]
@@ -153,7 +163,7 @@ public final class CPULoadSampler: Sampler<CPULoad> {
         var info = host_cpu_load_info()
         let result: kern_return_t = withUnsafeMutablePointer(to: &info) {
             $0.withMemoryRebound(to: integer_t.self, capacity: count) {
-                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &size)
+                host_statistics(Self.hostPort, HOST_CPU_LOAD_INFO, $0, &size)
             }
         }
         guard result == KERN_SUCCESS else { return nil }

@@ -4,11 +4,23 @@ import AppKit
 import SwiftUI
 
 enum DefierAvatar {
-    /// Chat bubble avatar matching current pet skin.
+    private static let cacheLock = NSLock()
+    private static var cache: [String: NSImage] = [:]
+
+    /// Chat bubble avatar matching current pet skin (cached per skin+size).
     static func image(size: CGFloat, skin: PetSkin = PetSkinStore.current) -> NSImage {
+        let s = max(40, size)
+        let key = "\(skin.rawValue)-\(Int(s.rounded()))"
+        cacheLock.lock()
+        if let hit = cache[key] {
+            cacheLock.unlock()
+            return hit
+        }
+        cacheLock.unlock()
+
+        let rendered: NSImage
         // Prefer packaged art if present
         if let asset = PetAssets.image(for: .idle, skin: skin) {
-            let s = max(40, size)
             let out = NSImage(size: NSSize(width: s, height: s))
             out.lockFocus()
             NSColor.clear.setFill()
@@ -21,10 +33,14 @@ enum DefierAvatar {
                        operation: .sourceOver,
                        fraction: 1)
             out.unlockFocus()
-            return out
+            rendered = out
+        } else {
+            rendered = knightAvatar(size: s)
         }
-
-        return knightAvatar(size: size)
+        cacheLock.lock()
+        cache[key] = rendered
+        cacheLock.unlock()
+        return rendered
     }
 
     private static func knightAvatar(size: CGFloat) -> NSImage {

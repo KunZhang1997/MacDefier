@@ -173,50 +173,7 @@ struct MonitorHistoryEngine {
     }
 }
 
-/// Serial I/O; atomic replacement. Histories stay local and never include process arguments or file contents.
-final class MonitorHistoryStorage: @unchecked Sendable {
-    let url: URL
-    private let queue = DispatchQueue(label: "com.macdefier.history.storage", qos: .utility)
-    init(url: URL) { self.url = url }
-    func load() async throws -> MonitorHistoryArchive {
-        try await withCheckedThrowingContinuation { continuation in
-            queue.async { [url] in
-                do {
-                    guard FileManager.default.fileExists(atPath: url.path) else { continuation.resume(returning: .init()); return }
-                    let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-                    guard size < 32_000_000 else { throw CocoaError(.fileReadCorruptFile) }
-                    let value = try JSONDecoder().decode(MonitorHistoryArchive.self, from: Data(contentsOf: url))
-                    guard value.version == 1, [6,24,72].contains(value.retentionHours) else { throw CocoaError(.fileReadCorruptFile) }
-                    continuation.resume(returning: value)
-                } catch { continuation.resume(throwing: error) }
-            }
-        }
-    }
-    @discardableResult func save(_ value: MonitorHistoryArchive) async throws -> MonitorHistoryArchive {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<MonitorHistoryArchive, Error>) in
-            queue.async { [url] in
-                do {
-                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
-                                                           attributes: [.posixPermissions: 0o700])
-                    var bounded = value
-                    var encoded = try JSONEncoder().encode(bounded)
-                    // Enforce the same on-disk budget we promise to read. Time/count caps alone
-                    // do not bound nested event frames or long executable paths.
-                    while encoded.count > 16_000_000 {
-                        if bounded.events.count > 1 { bounded.events.removeFirst() }
-                        else if bounded.actions.count > 1 { bounded.actions.removeFirst() }
-                        else if bounded.minuteSamples.count > 60 { bounded.minuteSamples.removeFirst(min(60, bounded.minuteSamples.count - 60)) }
-                        else { throw CocoaError(.fileWriteOutOfSpace) }
-                        encoded = try JSONEncoder().encode(bounded)
-                    }
-                    try encoded.write(to: url, options: .atomic)
-                    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-                    continuation.resume(returning: bounded)
-                } catch { continuation.resume(throwing: error) }
-            }
-        }
-    }
-}
+// MonitorHistoryStorage is implemented in MonitorHistorySQLite.swift (SQLite3 WAL + legacy JSON migration).
 
 @MainActor public final class MonitorHistoryRecorder: ObservableObject {
     @Published public private(set) var archive = MonitorHistoryArchive()
@@ -234,6 +191,7 @@ final class MonitorHistoryStorage: @unchecked Sendable {
     private var observers: [NSObjectProtocol] = []
     private var boostUntil = Date.distantPast
     private var lastSave = Date.distantPast
+    private var pendingLegacyStubReset = false
     private let defaults: UserDefaults
     private let storage: MonitorHistoryStorage
     public init(directory: URL? = nil, defaults: UserDefaults = .standard) {
@@ -289,11 +247,17 @@ final class MonitorHistoryStorage: @unchecked Sendable {
         // Await queued persistence before the final write so app termination cannot discard the latest event/action.
         if let saveTask { await saveTask.value }
         guard storageWritable else { return }
-        do { engine.archive = try await storage.save(engine.archive); publish() } catch { storageFailed = true }
+        do {
+            engine.archive = try await storage.save(engine.archive, replacingLegacyStub: pendingLegacyStubReset)
+            pendingLegacyStubReset = false
+            await storage.checkpoint()
+            publish()
+        } catch { storageFailed = true }
     }
     public func clear() {
         guard ready else { return }
         storageWritable = true
+        pendingLegacyStubReset = true
         let retention = engine.archive.retentionHours
         engine = .init(); engine.archive.retentionHours = retention
         boostUntil = .distantPast; publish(); updateDemand(); persist()
@@ -365,7 +329,9 @@ final class MonitorHistoryStorage: @unchecked Sendable {
                 let revision = saveRevision
                 let stateRevision = archiveRevision
                 do {
-                    let saved = try await storage.save(engine.archive)
+                    let replaceStub = pendingLegacyStubReset
+                    let saved = try await storage.save(engine.archive, replacingLegacyStub: replaceStub)
+                    if replaceStub { pendingLegacyStubReset = false }
                     if stateRevision == archiveRevision { engine.archive = saved; publish() }
                     storageFailed = false
                 } catch { storageFailed = true }

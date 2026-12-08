@@ -101,12 +101,19 @@ public enum AIToolCleanupExecutor {
             }
             if failure == nil, !validate(candidate, home: home, moved: [], completedModels: completedModelPaths, execution: execution) { failure = "invalid_catalog" }
             if failure == nil {
+                // Upfront atomic preflight on the whole candidate before moving its first resource
+                // (avoids partial moves when a later resource is open), then check only the single
+                // resource about to be moved on each step (O(R) instead of O(R^2) lsof invocations).
+                if resources.count > 1,
+                   let reason = execution.cleanupGuard.blockingReason(candidate, home: home) {
+                    failure = reason
+                }
+            }
+            if failure == nil {
                 for resource in resources {
                     if Task.isCancelled { failure = "cancelled"; break }
-                    // Do not ask lsof about resources already moved by this operation.
-                    let remaining = resources.filter { !movedPaths.contains($0.path) }
                     let guarded = AICleanupCandidate(tool: candidate.tool, kind: candidate.kind,
-                        title: candidate.title, resources: remaining, state: .ready, reason: candidate.reason,
+                        title: candidate.title, resources: [resource], state: .ready, reason: candidate.reason,
                         metadata: candidate.metadata, contextPath: candidate.path)
                     if let reason = execution.cleanupGuard.blockingReason(guarded, home: home) { failure = reason; break }
                     guard validate(candidate, home: home, moved: movedPaths, completedModels: completedModelPaths, execution: execution),

@@ -35,7 +35,7 @@ public final class NetworkUsageSampler: Sampler<NetworkOverview> {
     private let confirmNeeded = 2
     private var ipHistory: [IPHistoryEntry] = []
     private var geoCache: [String: IPGeoCacheEntry] = [:]
-    private var lastPublicFetch: Date = .distantPast
+    private var lastPublicFetchUptime: Double = -1
     private let publicFetchMinInterval: TimeInterval = 20
     private var isFetchingPublic = false
     private var isFetchingGeo = false
@@ -164,7 +164,7 @@ public final class NetworkUsageSampler: Sampler<NetworkOverview> {
         }
 
         let primary = list.first(where: \.isPrimary) ?? list.first
-        let wifi = readWiFiDetails()
+        let wifi = cachedWiFiDetails(for: primary?.interface)
         // gateway/DNS/MAC 是慢变信息，走 10s 缓存（此前每秒全量查 SCDynamicStore/getifaddrs）
         let ctx = networkContext(for: primary?.interface)
 
@@ -256,6 +256,8 @@ public final class NetworkUsageSampler: Sampler<NetworkOverview> {
         wrapOffsets.removeAll()
         measuredRateInterfaces.removeAll()
         history.removeAll()
+        lastWiFiUptime = -1
+        lastContextRefreshUptime = -1
         var restarted = value ?? .init()
         restarted.interfaces = []
         restarted.primary = nil
@@ -406,6 +408,24 @@ public final class NetworkUsageSampler: Sampler<NetworkOverview> {
         var transmitRateMbps: Double?
     }
 
+    private var lastWiFiPack = WiFiPack()
+    private var lastWiFiUptime: Double = -1
+    private var lastWiFiInterface: String?
+
+    /// Cache CoreWLAN airportd XPC queries for 5s (invalidated immediately if primary interface changes),
+    /// eliminating 8 synchronous CoreWLAN XPC calls every 1s.
+    private func cachedWiFiDetails(for interfaceName: String?) -> WiFiPack {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        if lastWiFiInterface == interfaceName, lastWiFiUptime >= 0, nowUptime - lastWiFiUptime < 5 {
+            return lastWiFiPack
+        }
+        let pack = readWiFiDetails()
+        lastWiFiPack = pack
+        lastWiFiUptime = nowUptime
+        lastWiFiInterface = interfaceName
+        return pack
+    }
+
     private func readWiFiDetails() -> WiFiPack {
         var pack = WiFiPack()
         guard let iface = CWWiFiClient.shared().interface(), iface.powerOn() else { return pack }
@@ -481,17 +501,17 @@ public final class NetworkUsageSampler: Sampler<NetworkOverview> {
     private var cachedDNS: [String] = []
     private var cachedMAC: String?
     private var cachedMACInterface: String?
-    private var lastContextRefresh: Date = .distantPast
+    private var lastContextRefreshUptime: Double = -1
 
     /// 慢变网络上下文缓存：≥10s 或主接口变化才重查（gateway/DNS/MAC 不会每秒变）
     private func networkContext(for iface: String?) -> (gateway: String?, dns: [String], mac: String?) {
-        let now = Date()
-        if now.timeIntervalSince(lastContextRefresh) >= 10 || iface != cachedMACInterface {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        if lastContextRefreshUptime < 0 || nowUptime - lastContextRefreshUptime >= 10 || iface != cachedMACInterface {
             cachedGateway = defaultGateway()
             cachedDNS = dnsServers()
             cachedMACInterface = iface
             cachedMAC = iface.flatMap { macAddress(for: $0) }
-            lastContextRefresh = now
+            lastContextRefreshUptime = nowUptime
         }
         return (cachedGateway, cachedDNS, cachedMAC)
     }
@@ -549,13 +569,13 @@ public final class NetworkUsageSampler: Sampler<NetworkOverview> {
 
     private func maybeFetchPublicIP() {
         guard isPublicIPLookupEnabled else { return }
-        let now = Date()
+        let nowUptime = ProcessInfo.processInfo.systemUptime
         stateLock.lock()
-        guard now.timeIntervalSince(lastPublicFetch) >= publicFetchMinInterval, !isFetchingPublic else {
+        guard (lastPublicFetchUptime < 0 || nowUptime - lastPublicFetchUptime >= publicFetchMinInterval), !isFetchingPublic else {
             stateLock.unlock()
             return
         }
-        lastPublicFetch = now
+        lastPublicFetchUptime = nowUptime
         isFetchingPublic = true
         let gen = publicIPLookupGeneration
         stateLock.unlock()
@@ -598,7 +618,7 @@ public final class NetworkUsageSampler: Sampler<NetworkOverview> {
                     currentCountryCode = cached.countryCode
                         ?? CountryFlag.code(fromCountryName: cached.country ?? currentCountry)
                 }
-                // 旧缓存无 code：用国名反填，避免无意义重拉
+                // 旧缓存无 code：用国名反填，避免无意义重拉（仅实际更新了缓存时才写盘，消除每 20s 死循环重写 SSD）
                 if cached.countryCode == nil, let code = currentCountryCode {
                     geoCache[ip] = IPGeoCacheEntry(
                         city: cached.city ?? currentCity,
@@ -606,8 +626,6 @@ public final class NetworkUsageSampler: Sampler<NetworkOverview> {
                         countryCode: code,
                         updatedAt: cached.updatedAt
                     )
-                    disk = diskSnapshotLocked()
-                } else if currentCity == nil || currentCountry == nil {
                     disk = diskSnapshotLocked()
                 }
             }

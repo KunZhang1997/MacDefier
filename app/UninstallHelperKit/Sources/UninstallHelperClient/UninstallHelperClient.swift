@@ -16,15 +16,29 @@ public actor UninstallHelperClient {
 
     /// Proactively sync an already-enabled SMAppService registration if the
     /// bundled helper binary changed on disk (rebuild, reinstall or Sparkle update).
+    /// Runs cryptographic code-signing and SHA-256 checks off @MainActor.
     public func synchronizeRegistrationIfNeeded() async {
         if let existing = syncTask {
             await existing.value
             return
         }
         guard !busy else { return }
-        let task = Task { @MainActor in
-            guard let endpoint = try? UninstallHelperTrust.current(role: .client) else { return }
-            await UninstallHelperSetup.synchronizeEnabledRegistrationIfNeeded(endpoint)
+        let task = Task {
+            let prepared: (endpoint: UninstallHelperEndpoint, configOK: Bool, validHelper: Bool, fingerprint: String?)? =
+                await Task.detached(priority: .utility) {
+                    guard let endpoint = try? UninstallHelperTrust.current(role: .client) else { return nil }
+                    let configOK = UninstallHelperSetup.configurationAvailable(serviceName: endpoint.serviceName)
+                    let valid = configOK && (try? UninstallHelperTrust.validateBundledHelper(endpoint: endpoint)) != nil
+                    let fp = valid ? UninstallHelperSetup.bundledServiceFingerprint(serviceName: endpoint.serviceName) : nil
+                    return (endpoint, configOK, valid, fp)
+                }.value
+            guard let prepared else { return }
+            await UninstallHelperSetup.synchronizeEnabledRegistrationIfNeeded(
+                prepared.endpoint,
+                prevalidatedConfigOK: prepared.configOK,
+                prevalidatedHelperOK: prepared.validHelper,
+                precomputedFingerprint: prepared.fingerprint
+            )
         }
         syncTask = task
         await task.value
@@ -32,7 +46,7 @@ public actor UninstallHelperClient {
     }
 
     public func move(_ request: UninstallRequest) async throws -> UninstallResult {
-        if let pendingSync = syncTask { await pendingSync.value }
+        while let pendingSync = syncTask { await pendingSync.value }
         guard !busy else { throw UninstallHelperFailure("resource_mutation_busy") }
         busy = true
         defer { busy = false }
@@ -67,7 +81,7 @@ public actor UninstallHelperClient {
     }
 
     public func enable() async throws {
-        if let pendingSync = syncTask { await pendingSync.value }
+        while let pendingSync = syncTask { await pendingSync.value }
         guard !busy else { throw UninstallHelperFailure("resource_mutation_busy") }
         busy = true
         defer { busy = false }
@@ -80,7 +94,7 @@ public actor UninstallHelperClient {
     }
 
     public func disable() async throws {
-        if let pendingSync = syncTask { await pendingSync.value }
+        while let pendingSync = syncTask { await pendingSync.value }
         guard !busy else { throw UninstallHelperFailure("resource_mutation_busy") }
         busy = true
         defer { busy = false }

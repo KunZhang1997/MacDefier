@@ -12,6 +12,7 @@ enum DiagnosticScanStore {
     private static let jsonName = "last_diagnostic_scan.json"
     private static let textName = "last_diagnostic_scan.txt"
     private static let rawAIName = "last_ai_scan_raw.txt"
+    private static let saveQueue = DispatchQueue(label: "com.macdefier.diagnostic.store", qos: .utility)
 
     private static var supportDir: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -68,6 +69,24 @@ enum DiagnosticScanStore {
         lastError: String?,
         rawAIReply: String?,
         directory: URL? = nil
+    ) {
+        saveQueue.sync {
+            saveLocked(
+                report: report,
+                useAI: useAI,
+                lastError: lastError,
+                rawAIReply: rawAIReply,
+                directory: directory
+            )
+        }
+    }
+
+    private static func saveLocked(
+        report: DiagnosticReport,
+        useAI: Bool,
+        lastError: String?,
+        rawAIReply: String?,
+        directory: URL?
     ) {
         let findings = report.findings.map {
             FindingDTO(

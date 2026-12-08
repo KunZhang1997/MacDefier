@@ -110,15 +110,20 @@ public struct AICleanupCandidate: Identifiable, Sendable {
 
 public enum AIResourceTotals {
     /// Parent coverage plus filesystem identity dedup; path siblings never overlap.
+    /// Pre-splits path components once (Schwartzian transform) instead of O(N log N) splits inside comparator.
     public static func unique(_ resources: [AIResource]) -> [AIResource] {
-        let sorted = resources.sorted {
-            let a = $0.path.split(separator: "/"), b = $0.path.split(separator: "/")
-            return a == b ? $0.bytes > $1.bytes : a.lexicographicallyPrecedes(b)
+        guard resources.count > 1 else { return resources }
+        let keyed = resources.map { (resource: $0, components: $0.path.split(separator: "/")) }
+        let sorted = keyed.sorted { lhs, rhs in
+            if lhs.components == rhs.components { return lhs.resource.bytes > rhs.resource.bytes }
+            return lhs.components.lexicographicallyPrecedes(rhs.components)
         }
         var ids = Set<String>(), paths = Set<String>(), result: [AIResource] = []
+        result.reserveCapacity(sorted.count)
         var parent: String?
-        for resource in sorted {
-            if let parent, resource.path == parent || resource.path.hasPrefix(parent + "/") { continue }
+        for entry in sorted {
+            let resource = entry.resource
+            if let parent, PathGate.hasComponentPrefix(resource.path, prefix: parent) { continue }
             guard paths.insert(resource.path).inserted, ids.insert(resource.identity).inserted else { continue }
             result.append(resource); parent = resource.path
         }
